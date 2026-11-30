@@ -143,7 +143,7 @@ class SearchPipe:
                                 "is currently only supported for read inputs; skipping it.")
                         else:
                             weebill_profile = os.path.join(weebill_working_directory, 'weebill_annotated.tsv')
-                            WeebillProfiler(viral=viral_profile_output).run_from_reads(
+                            WeebillProfiler().run_from_reads(
                                 weebill_forward_reads, weebill_reverse_reads, metapackage, weebill_threads,
                                 weebill_profile, weebill_working_directory, sketch_output=output_weebill_sketch)
                             use_joint = True
@@ -172,7 +172,7 @@ class SearchPipe:
                         "only supported for read inputs; skipping it.")
                 else:
                     with tempfile.TemporaryDirectory(prefix='singlem-weebill') as weebill_working_directory:
-                        WeebillProfiler(viral=viral_profile_output).run_from_reads(
+                        WeebillProfiler().run_from_reads(
                             weebill_forward_reads, weebill_reverse_reads, metapackage, weebill_threads,
                             os.path.join(weebill_working_directory, 'weebill_annotated.tsv'),
                             weebill_working_directory, sketch_output=output_weebill_sketch)
