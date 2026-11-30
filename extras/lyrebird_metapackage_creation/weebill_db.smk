@@ -20,7 +20,7 @@ Config keys:
     output_dir:       as for the other pipelines.
 
 Optionally, to bundle the database into a copy of an existing (v6+) Lyrebird
-metapackage, making it v7, without rebuilding it (3_build_mpkg.smk instead bundles it
+metapackage, making it v7 with a DuckDB read name store, without rebuilding it (3_build_mpkg.smk instead bundles it
 when building from scratch):
     weebill_input_metapackage:   the metapackage (or its .zb directory) to copy.
     weebill_output_metapackage:  where to write the copy.
@@ -103,13 +103,23 @@ rule bundle_weebill_db:
         metapackage = directory(config.get("weebill_output_metapackage", "unused")),
     params:
         c = weebill_c,
+        # The SingleM repository, whose pixi environment and code convert the read
+        # name store, since this pipeline's environment has no singlem.
+        repo = workflow.basedir + "/../..",
     resources:
-        mem_mb = 4 * 1024,
+        mem_mb = 8 * 1024,
         runtime = 2 * 60,
     benchmark:
         benchmark_dir + "/bundle_weebill_db.benchmark"
     log:
         logs_dir + "/weebill/bundle_weebill_db.log"
     shell:
-        "python {workflow.basedir}/scripts/bundle_weebill_db.py --input-metapackage {input.metapackage} "
-        "--weebill-db {input.syl2db} --weebill-c {params.c} --output-metapackage {output.metapackage} &> {log}"
+        # v7 metapackages built from scratch have a DuckDB read name store with a
+        # genome_taxonomy table, so convert the copied v6 SQLite store to match,
+        # then remove it, since CONTENTS.json no longer points to it.
+        "(python {workflow.basedir}/scripts/bundle_weebill_db.py --input-metapackage {input.metapackage} "
+        "--weebill-db {input.syl2db} --weebill-c {params.c} --output-metapackage {output.metapackage} && "
+        "pixi run --manifest-path {params.repo}/pixi.toml python {params.repo}/extras/add_genome_taxonomy_table.py "
+        "--metapackage {output.metapackage} && "
+        "grep -q '\"sqlite_db_path_key\": \"read_taxonomies.duckdb\"' {output.metapackage}/CONTENTS.json && "
+        "rm -f {output.metapackage}/read_taxonomies.sqlite3) &> {log}"
