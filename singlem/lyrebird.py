@@ -66,8 +66,11 @@ def main():
 
     # Reuse pipe args from main
     common_pipe_arguments = pipe_parser.add_argument_group('Common options')
-    # weebill is not supported for viral profiling, so its arguments are left out.
     add_common_pipe_arguments(common_pipe_arguments, extra_args=True, weebill=False)
+    common_pipe_arguments.add_argument('--no-weebill', action='store_true',
+        help="Do not run weebill even if the metapackage bundles a weebill database, so the taxonomic profile comes from the marker genes alone. "
+            "By default, when it does and the input is reads, known phage are profiled by weebill (k-mers) at their own coverage, the marker coverage "
+            "they explain is removed, and only the remainder is condensed as novel phage (as 'lyrebird condense --weebill-residual').")
 
     less_common_pipe_arguments = pipe_parser.add_argument_group('Less common options')
     add_less_common_pipe_arguments(less_common_pipe_arguments, extra_args=True)
@@ -87,6 +90,16 @@ def main():
     condense_description = 'Combine OTU tables across different markers into a single taxonomic profile. Modified for non-universal markers and requires a Lyrebird metapackage. Note that while this mode can be run independently, it is often more straightforward to invoke its methodology by specifying -p / --taxonomic-profile when running pipe mode.'
     condense_parser = bird_argparser.new_subparser('condense', condense_description)
     add_condense_arguments(condense_parser, weebill=False)
+    from singlem.condense_viral_residual import DEFAULT_RESIDUAL_CEILING
+    weebill_condense_arguments = condense_parser.add_argument_group("Weebill (k-mer) integration")
+    weebill_condense_arguments.add_argument('--weebill-profile', metavar='filename',
+        help="weebill profile TSV of the same sample(s) against a database of the metapackage's phage genomes, with taxonomy and True_cov (weebill -u, recommended) or Eff_cov columns. Without --weebill-residual, phage weebill detected but the markers missed are added to the profile.")
+    weebill_condense_arguments.add_argument('--weebill-residual', action='store_true',
+        help="profile known phage from weebill and novel phage from the markers: each weebill species is reported at its own coverage, marker coverage that weebill species explain is removed, and only the remainder is condensed as novel phage (at genus level or above). Requires --weebill-profile [default: off]")
+    weebill_condense_arguments.add_argument('--weebill-residual-ceiling', type=float, default=DEFAULT_RESIDUAL_CEILING,
+        help="[--weebill-residual] a marker's reads are attributed to the weebill species it hits until they exceed what this many times the species' coverage would plausibly give (a Poisson upper quantile); the excess is treated as novel [default: {}]".format(DEFAULT_RESIDUAL_CEILING))
+    weebill_condense_arguments.add_argument('--alpha', type=float,
+        help="scale factor converting weebill coverage to Lyrebird coverage units [default: 1 for a True_cov (weebill -u) profile; otherwise estimated from weebill species detected on their markers]")
 
     args = bird_argparser.parse_the_args()
     parse_genome_fasta_files(args)
@@ -153,6 +166,7 @@ def main():
             max_species_divergence = args.max_species_divergence,
             repair_frameshifts = not args.no_repair_frameshifts,
             max_frameshift_repair_divergence = args.max_frameshift_repair_divergence,
+            no_weebill = args.no_weebill,
         )
 
     elif args.subparser_name=='renew':
@@ -200,7 +214,11 @@ def main():
             output_otu_table = args.taxonomic_profile,
             krona = args.taxonomic_profile_krona,
             min_taxon_coverage = args.min_taxon_coverage,
-            output_after_em_otu_table = args.output_after_em_otu_table)
+            output_after_em_otu_table = args.output_after_em_otu_table,
+            weebill_profile = args.weebill_profile,
+            weebill_residual = args.weebill_residual,
+            weebill_residual_ceiling = args.weebill_residual_ceiling,
+            alpha = args.alpha)
 
     elif args.subparser_name=='data':
         from singlem.metapackage import Metapackage

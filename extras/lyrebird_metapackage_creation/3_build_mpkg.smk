@@ -8,6 +8,18 @@ Update config.yaml
 Run `snakemake --cores 64 --use-conda`
 """
 
+# TODO: Reference sequences in the spkgs should be named like standard SingleM's,
+# '<marker>~<genome>‡<gene>' (as 'singlem supplement' writes them), so that the
+# genome a sequence came from is delimited by the '‡' and can be recovered
+# reliably by genome_key_from_read_name in singlem/metapackage_read_name_store.py.
+# Lyrebird metapackages instead name them '<marker>~<genome ID>', which is only
+# matched to weebill genomes by a final fallback that takes everything after the
+# '~'. Naming with the '‡' has not yet been implemented here, so croak rather than
+# build another metapackage in the old format.
+raise Exception(
+    "3_build_mpkg.smk should name reference sequences '<marker>~<genome>‡<gene>' like standard "
+    "SingleM, but this has not yet been implemented. See the note at the top of 3_build_mpkg.smk.")
+
 import pandas as pd
 import os
 # import shutil
@@ -138,9 +150,13 @@ rule create_Lyrebird_metapackage:
     input:
         packages = expand(output_dir + "/chainsaw/{spkg}.spkg", spkg=hmms_and_names.index),
         sdb = output_dir + "/taxonomy/transcripts.sdb",
+        # Built by weebill_db.smk
+        weebill_db = output_dir + "/weebill/" + config.get("weebill_db_name", "lyrebird_viral") + ".syl2db",
     output:
         metapackage = directory(output_dir + "/metapackage/" + config["output_metapackage"]),
         done = output_dir + "/metapackage.done"
+    params:
+        weebill_c = config.get("weebill_c", 100),
     log:
         logs_dir + "/metapackage.log"
     threads: 1
@@ -156,6 +172,8 @@ rule create_Lyrebird_metapackage:
         "--no-taxon-genome-lengths "
         "--makeidx-sensitivity-params '--sensitive ' "
         "--calculate-average-num-genes-per-species "
+        "--weebill-db {input.weebill_db} "
+        "--weebill-c {params.weebill_c} "
         "--metapackage {output.metapackage} "
         "--threads {threads} "
         "&> {log}; "

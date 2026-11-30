@@ -22,6 +22,7 @@
 #=======================================================================
 
 import unittest
+import tempfile
 import os.path
 import sys
 import extern
@@ -334,6 +335,17 @@ class Tests(unittest.TestCase):
         ecoli_key = _canonical_species_key(self.S_ECOLI)
         self.assertIn(ecoli_key, hits)
         self.assertEqual(9.0, hits[ecoli_key].eff_cov)
+
+    def test_weebill_profile_read_tsv_sums_genomes_of_one_species(self):
+        with tempfile.TemporaryDirectory(prefix='singlem-weebill-test') as d:
+            path = os.path.join(d, 'w.tsv')
+            with open(path, 'w') as f:
+                f.write("Sample_file\ttaxonomy\tTrue_cov\n")
+                f.write("sample1.fq\t{}\t3.0\n".format(self.S_ECOLI))
+                f.write("sample1.fq\t{}\t2.0\n".format(self.S_ECOLI))
+            hits = WeebillProfile.read_tsv(path)['sample1']
+        self.assertEqual(1, len(hits))
+        self.assertEqual(5.0, hits[_canonical_species_key(self.S_ECOLI)].eff_cov)
 
     def test_weebill_profile_read_tsv_true_cov(self):
         # weebill -u (--estimate-unknown) reports True_cov in place of Eff_cov: a

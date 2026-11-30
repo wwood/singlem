@@ -29,6 +29,15 @@ DEFAULT_JOINT_CONDENSE_ARGUMENTS = {
     'alpha': 1.0,
 }
 
+# How lyrebird pipe condenses once weebill has profiled the reads. Phage lack
+# universal markers, so the joint deconvolution's novel budget cannot be estimated;
+# instead each phage weebill reports is taken at its own coverage, the marker
+# coverage it explains is removed, and only the remainder is condensed as novel.
+# alpha is left to default to 1 from weebill -u's True_cov.
+DEFAULT_VIRAL_WEEBILL_CONDENSE_ARGUMENTS = {
+    'weebill_residual': True,
+}
+
 # Set CSV field limit to deal with pipe --output-extras as per
 # https://github.com/wwood/singlem/issues/89 following
 # https://stackoverflow.com/questions/15063936/csv-error-field-larger-than-field-limit-131072
@@ -97,12 +106,21 @@ class Condenser:
         joint_adaptive_weebill_weight = kwargs.pop('joint_adaptive_weebill_weight', False)
         joint_pin_weebill_species = kwargs.pop('joint_pin_weebill_species', False)
         joint_novel_budget = kwargs.pop('joint_novel_budget', False)
+        weebill_residual = kwargs.pop('weebill_residual', False)
+        weebill_residual_ceiling = kwargs.pop('weebill_residual_ceiling', None)
         if len(kwargs) > 0:
             raise Exception("Unexpected arguments detected: %s" % kwargs)
         logging.info("Using minimum taxon coverage of {}".format(min_taxon_coverage))
 
         if joint and weebill_profile is None:
             raise Exception("condense --joint requires a weebill profile (--weebill-profile)")
+        if weebill_residual:
+            if weebill_profile is None:
+                raise Exception("--weebill-residual requires a weebill profile (--weebill-profile)")
+            if not viral_mode:
+                raise Exception("--weebill-residual is only supported in viral (lyrebird) mode")
+            if joint:
+                raise Exception("--weebill-residual and --joint cannot be used together")
 
         # Parse the weebill profile once. Used for Regime 3 injection, or for the
         # joint NNLS deconvolution when --joint is set.
@@ -157,7 +175,8 @@ class Condenser:
             return self._condense_a_sample(sample, sample_otus, markers, target_domains, trim_percent, min_taxon_coverage,
                 True, apply_diamond_expectation_maximisation, metapackage, output_after_em_otu_table, viral_mode,
                 weebill_hits, alpha, joint, joint_l1_penalty, joint_absence_weight, joint_min_markers,
-                joint_adaptive_weebill_weight, joint_pin_weebill_species, joint_novel_budget)
+                joint_adaptive_weebill_weight, joint_pin_weebill_species, joint_novel_budget,
+                weebill_residual, weebill_residual_ceiling)
 
         condensed_samples = set()
         for sample, sample_otus in input_otu_table.each_sample_otus(generate_archive_otu_table=True):
@@ -263,7 +282,7 @@ class Condenser:
             output_after_em_otu_table, viral_mode, weebill_hits=None, alpha=None,
             joint=False, joint_l1_penalty=1.0, joint_absence_weight=100.0, joint_min_markers=3,
             joint_adaptive_weebill_weight=False, joint_pin_weebill_species=False,
-            joint_novel_budget=False):
+            joint_novel_budget=False, weebill_residual=False, weebill_residual_ceiling=None):
 
 
         # Remove off-target OTUs genes
@@ -293,6 +312,12 @@ class Condenser:
                         query_best_hits.add(best_hit.replace('; ',';')) # pre-emptively strip to avoid issues with whitespace
             # query_best_hits = [o.equal_best_hit_taxonomies() for o in sample_otus if o.taxonomy_assignment_method() == QUERY_BASED_ASSIGNMENT_METHOD]
             taxon_marker_counts = metapackage.get_taxon_marker_counts(query_best_hits)
+
+        if weebill_residual:
+            return self._condense_viral_weebill_residual(
+                sample, sample_otus, markers, target_domains, trim_percent, min_taxon_coverage,
+                metapackage, output_after_em_otu_table, weebill_hits if weebill_hits is not None else {},
+                alpha, weebill_residual_ceiling, avg_num_genes_per_species, taxon_marker_counts)
 
         # Joint mode replaces the EM + trimmed-mean condense (steps 2-4) with a
         # single NNLS deconvolution against the weebill profile.
@@ -365,6 +390,52 @@ class Condenser:
 
         self._report_taxonomic_level_assignment_stats(condensed_otus)
 
+        return condensed_otus
+
+    def _condense_viral_weebill_residual(self, sample, sample_otus, markers, target_domains, trim_percent,
+            min_taxon_coverage, metapackage, output_after_em_otu_table, weebill_hits, alpha, ceiling,
+            avg_num_genes_per_species, taxon_marker_counts):
+        '''Viral profiling with weebill by subtraction (see condense_viral_residual):
+        weebill's species are taken at their own coverage, and only the marker
+        coverage they do not explain is condensed, as novel phage, by the standard
+        viral algorithm.'''
+        from .condense_viral_residual import ViralWeebillResidual, DEFAULT_RESIDUAL_CEILING
+
+        logging.info("Converting DIAMOND IDs to taxons")
+        self._convert_diamond_best_hit_ids_to_taxonomies(metapackage, sample_otus)
+
+        if alpha is None:
+            alpha = ViralWeebillResidual.estimate_alpha(sample_otus, weebill_hits)
+        known = ViralWeebillResidual.known_species(weebill_hits, alpha)
+        logging.info("Sample {}: {} weebill species ({:.2f} total coverage, alpha={:.4f})".format(
+            sample, len(known), sum(k.coverage for k in known.values()), alpha))
+
+        residual_otus, _ = ViralWeebillResidual(
+            ceiling=ceiling if ceiling is not None else DEFAULT_RESIDUAL_CEILING).subtract(sample_otus, known)
+
+        # The residual carries no species-level assignments, so only the genus EM applies.
+        residual_otus = self._apply_genus_expectation_maximization(residual_otus, target_domains, avg_num_genes_per_species)
+
+        if output_after_em_otu_table:
+            residual_otus.alignment_hmm_sha256s = 'na'
+            residual_otus.singlem_package_sha256s = 'na'
+            with open(output_after_em_otu_table, 'w') as f:
+                residual_otus.write_to(f)
+
+        condensed_otus = self._condense_domain_to_species(
+            sample, residual_otus, markers, target_domains, trim_percent, min_taxon_coverage,
+            avg_num_genes_per_species, taxon_marker_counts)
+        logging.info("Novel coverage from marker residual: {:.2f}".format(
+            sum([o.coverage for o in condensed_otus.breadth_first_iter()])))
+
+        # No push-down of genus coverage into species: what is left at genus level is
+        # by construction not the weebill species beneath it.
+        for species in known.values():
+            condensed_otus.tree.add_words(species.word_array, species.coverage)
+        logging.info("Total profile coverage after adding weebill species: {:.2f}".format(
+            sum([o.coverage for o in condensed_otus.breadth_first_iter()])))
+
+        self._report_taxonomic_level_assignment_stats(condensed_otus)
         return condensed_otus
 
     def _report_taxonomic_level_assignment_stats(self, condensed_otus):
@@ -1160,8 +1231,9 @@ class WeebillProfile:
 
     @staticmethod
     def read_tsv(path):
-        '''Parse the weebill TSV into {sample: {canonical_key: WeebillHit}}. When the
-        TSV has no recognised sample column, a single None key holds all hits.
+        '''Parse the weebill TSV into {sample: {canonical_key: WeebillHit}}, summing
+        the coverage of rows sharing a species. When the TSV has no recognised
+        sample column, a single None key holds all hits.
 
         The sample column carries weebill's Sample_file (e.g. a read file path such
         as "reads/mock.r1.fq"), while SingleM sample IDs are derived from the same
@@ -1192,7 +1264,14 @@ class WeebillProfile:
                 if sample not in sample_to_hits:
                     sample_to_hits[sample] = {}
                 key = _canonical_species_key(taxonomy)
-                sample_to_hits[sample][key] = WeebillHit(taxonomy.strip(), eff_cov)
+                existing = sample_to_hits[sample].get(key)
+                if existing is None:
+                    sample_to_hits[sample][key] = WeebillHit(taxonomy.strip(), eff_cov)
+                else:
+                    # Several genomes of one species (e.g. a supplemented genome
+                    # alongside an existing one) each get a row, so the species'
+                    # coverage is their sum.
+                    existing.eff_cov += eff_cov
         return sample_to_hits
 
 def _tmean(data, proportiontocut):

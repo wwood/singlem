@@ -83,14 +83,18 @@ class SearchPipe:
         if viral_profile_output and outputting_taxonomic_profile and metapackage.version < 6:
             raise Exception("Viral profile output is only available for metapackages version 6 or higher")
 
-        # Viral profiling (lyrebird) does not support weebill: its markers are not
-        # single-copy, so condense falls back to the standard algorithm and there is
-        # nothing for a weebill profile to be integrated into.
-        weebill_available = not no_weebill and not viral_profile_output
+        weebill_available = not no_weebill
         if outputting_taxonomic_profile and weebill_available and len(metapackage.weebill_databases()) == 0:
-            raise Exception("The metapackage does not bundle a weebill database, so a joint SingleM + weebill "
-                "taxonomic profile cannot be produced. Pass --no-weebill to profile from the markers alone, or "
-                "use a metapackage that bundles a weebill database.")
+            if viral_profile_output:
+                # Lyrebird metapackages predating v7 bundle no weebill database, and
+                # the marker-only viral profile is still a valid one.
+                logging.warning("The metapackage does not bundle a weebill database, so known phage cannot be "
+                    "profiled by k-mers and the taxonomic profile comes from the marker genes alone. Use a "
+                    "metapackage that bundles a weebill database, or pass --no-weebill to silence this warning.")
+            else:
+                raise Exception("The metapackage does not bundle a weebill database, so a joint SingleM + weebill "
+                    "taxonomic profile cannot be produced. Pass --no-weebill to profile from the markers alone, or "
+                    "use a metapackage that bundles a weebill database.")
         weebill_available = weebill_available and len(metapackage.weebill_databases()) > 0
         running_weebill = outputting_taxonomic_profile and weebill_available
         # --output-weebill-sketch is honoured even when no taxonomic profile is
@@ -123,7 +127,7 @@ class SearchPipe:
 
             if outputting_taxonomic_profile:
                 tempfile.tempdir = original_tmpdir
-                from .condense import Condenser, DEFAULT_JOINT_CONDENSE_ARGUMENTS
+                from .condense import Condenser, DEFAULT_JOINT_CONDENSE_ARGUMENTS, DEFAULT_VIRAL_WEEBILL_CONDENSE_ARGUMENTS
                 from .weebill import WeebillProfiler
                 otu_table_collection = StreamingOtuTableCollection()
                 otu_table_collection.add_archive_otu_table_object(otu_table_object)
@@ -144,6 +148,13 @@ class SearchPipe:
                                 weebill_profile, weebill_working_directory, sketch_output=output_weebill_sketch)
                             use_joint = True
 
+                    if not use_joint:
+                        weebill_condense_arguments = {}
+                    elif viral_profile_output:
+                        weebill_condense_arguments = DEFAULT_VIRAL_WEEBILL_CONDENSE_ARGUMENTS
+                    else:
+                        weebill_condense_arguments = DEFAULT_JOINT_CONDENSE_ARGUMENTS
+
                     Condenser().condense(
                         input_streaming_otu_table = otu_table_collection,
                         output_otu_table = output_taxonomic_profile,
@@ -152,7 +163,7 @@ class SearchPipe:
                         min_taxon_coverage = min_taxon_coverage,
                         viral_mode = viral_profile_output,
                         weebill_profile = weebill_profile,
-                        **(DEFAULT_JOINT_CONDENSE_ARGUMENTS if use_joint else {})
+                        **weebill_condense_arguments
                     )
             elif sketching_weebill:
                 from .weebill import WeebillProfiler

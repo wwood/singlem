@@ -1408,6 +1408,84 @@ ATTAACAGTAGCTGAAGTTACTGACTTACGTTCACAATTACGTGAAGCTGGTGTTGAGTTTAAAGTATACAAAAACACTA
              'f__Korarchaeaceae; g__DRBY01; s__DRBY01 sp011042755'],
             rows[1:])
 
+    def _viral_metapackage(self, td, weebill_dbs):
+        # A v7 metapackage usable by lyrebird (viral mode needs
+        # avg_num_genes_per_species), optionally bundling a (fake) weebill database.
+        metapackage = os.path.join(td, 'a.smpkg')
+        shutil.copytree(os.path.join(path_to_data, 'archaeal_small.v4.smpkg'), metapackage)
+        contents_path = os.path.join(metapackage, 'CONTENTS.json')
+        with open(contents_path) as f:
+            contents = json.load(f)
+        contents.update({
+            'singlem_metapackage_version': 7,
+            'taxonomy_database_name': 'test', 'taxonomy_database_version': None,
+            'diamond_prefilter_performance_parameters': None,
+            'diamond_taxonomy_assignment_performance_parameters': None,
+            'makeidx_sensitivity_params': None, 'avg_num_genes_per_species': 3,
+            'weebill_dbs': [{'db': 'fake.syl2db', 'c': 100}] if weebill_dbs else []})
+        with open(contents_path, 'w') as f:
+            json.dump(contents, f)
+        open(os.path.join(metapackage, 'fake.syl2db'), 'w').close()
+        return metapackage
+
+    def test_lyrebird_weebill_profile_by_default(self):
+        # lyrebird pipe runs weebill when the metapackage bundles a database, and
+        # maps its genomes to taxonomy by file name rather than GTDB accession.
+        with tempfile.TemporaryDirectory() as td:
+            metapackage = self._viral_metapackage(td, True)
+            bin_dir = os.path.join(td, 'bin')
+            os.mkdir(bin_dir)
+            fake_weebill = os.path.join(bin_dir, 'weebill')
+            with open(fake_weebill, 'w') as f:
+                f.write('#!/bin/bash\n'
+                        'echo "$@" >> {}\n'
+                        'while [ $# -gt 0 ]; do\n'
+                        '  if [ "$1" = -o ]; then out=$2; fi\n'
+                        '  if [ "$1" = -r ]; then reads=$2; fi\n'
+                        '  shift\n'
+                        'done\n'
+                        'printf "Sample_file\\tGenome_file\\tTrue_cov\\n%s\\t/genomes/GB_GCA_011042755.1.fna\\t3.5\\n" '
+                        '"$reads" > "$out"\n'.format(os.path.join(td, 'weebill_args')))
+            os.chmod(fake_weebill, 0o755)
+
+            reads = os.path.join(td, 'reads.fa')
+            with open(reads, 'w') as f:
+                f.write('>r1\n{}\n>r2\n{}\n'.format('ACGT' * 50, 'TTGCA' * 40))
+            profile = os.path.join(td, 'profile.tsv')
+            extern.run('PATH={}:$PATH lyrebird pipe --sequences {} --metapackage {} -p {}'.format(
+                bin_dir, reads, metapackage, profile))
+            with open(profile) as f:
+                rows = [line.rstrip('\n').split('\t') for line in f]
+            with open(os.path.join(td, 'weebill_args')) as f:
+                weebill_args = f.read()
+        self.assertIn('profile --two-stage', weebill_args)
+        self.assertIn('-u', weebill_args.split())
+        self.assertEqual(['sample', 'coverage', 'taxonomy'], rows[0])
+        self.assertIn(
+            ['reads', '3.5', 'Root; d__Archaea; p__Thermoproteota; c__Korarchaeia; o__Korarchaeales; '
+             'f__Korarchaeaceae; g__DRBY01; s__DRBY01 sp011042755'],
+            rows[1:])
+
+    def test_lyrebird_without_weebill_db_warns(self):
+        with tempfile.TemporaryDirectory() as td:
+            metapackage = self._viral_metapackage(td, False)
+            reads = os.path.join(td, 'reads.fa')
+            with open(reads, 'w') as f:
+                f.write('>r1\n{}\n'.format('ACGT' * 50))
+            proc = subprocess.run(
+                'lyrebird pipe --sequences {} --metapackage {} -p {}'.format(
+                    reads, metapackage, os.path.join(td, 'profile.tsv')),
+                shell=True, capture_output=True, text=True)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertIn('does not bundle a weebill database', proc.stderr)
+
+            proc = subprocess.run(
+                'lyrebird pipe --sequences {} --metapackage {} -p {} --no-weebill'.format(
+                    reads, metapackage, os.path.join(td, 'profile.tsv')),
+                shell=True, capture_output=True, text=True)
+            self.assertEqual(0, proc.returncode, proc.stderr)
+            self.assertNotIn('does not bundle a weebill database', proc.stderr)
+
     def test_read_chunk_number_incompatible_with_weebill(self):
         # weebill would see the whole of the reads, not just the chunk.
         with tempfile.TemporaryDirectory() as td:

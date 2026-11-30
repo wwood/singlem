@@ -11,3 +11,7 @@ gtdb_proviruses: /work/microbiome/msingle/rossenzhao/genomad_full_gtdb/gtdb_r214
 
 output_dir: outdir # Placeholder directory where all output files will be stored
 output_metapackage: lyrebird_v0.4.0_phrog_v4.1_YYYYMMDD.smpkg
+
+# weebill two-stage database of the viral genome reps (weebill_db.smk)
+weebill_genomes: /mnt/hpccs01/work/microbiome/msingle/rossenzhao/ictv-imgvr/genomes
+weebill_c: 100
