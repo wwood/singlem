@@ -8,6 +8,9 @@ import shutil
 import extern
 
 _GENOME_ACCESSION_REGEX = re.compile(r'(GC[AF]_\d+\.\d+)')
+# Stripped from a genome file's basename to recover the genome ID it is named by,
+# for metapackages (Lyrebird's) whose genomes are not named by GTDB accession.
+_GENOME_FILE_EXTENSION_REGEX = re.compile(r'\.(fna|fa|fasta|fas|fsa|fsa_nt|ffn)(\.gz)?$')
 
 # weebill's two-stage databases, the only kind 'weebill profile --two-stage' reads
 # and so the only kind a metapackage may bundle.
@@ -36,7 +39,14 @@ class WeebillProfiler:
     True_cov rather than Eff_cov. That correction is what puts the coverages in
     SingleM's units, so condense can take alpha as 1 rather than calibrating it.
 
+    In viral (Lyrebird) mode genomes are instead identified by their file name, less
+    its fasta extension, which is matched to the genome ID in the metapackage's read
+    names ('<marker>~<genome ID>'), since viral genomes have no GTDB accession.
+
     Requires the weebill binary on the PATH.'''
+
+    def __init__(self, viral=False):
+        self._viral = viral
 
     def run_from_reads(self, forward_reads, reverse_reads, metapackage, threads,
                        output_annotated_tsv, working_directory, sketch_output=None):
@@ -88,7 +98,10 @@ class WeebillProfiler:
                 if accession is not None:
                     needed.add(accession)
 
-        accession_to_taxonomy = metapackage.genome_accession_to_taxonomy(needed)
+        if self._viral:
+            accession_to_taxonomy = metapackage.genome_id_to_taxonomy(needed)
+        else:
+            accession_to_taxonomy = metapackage.genome_accession_to_taxonomy(needed)
 
         num_written = 0
         num_skipped = 0
@@ -103,7 +116,7 @@ class WeebillProfiler:
                     continue
                 out.write('\t'.join([sample, taxonomy, coverage]) + '\n')
                 num_written += 1
-        logging.info("Annotated {} weebill genome coverages with GTDB taxonomy ({} unmatched)".format(
+        logging.info("Annotated {} weebill genome coverages with metapackage taxonomy ({} unmatched)".format(
             num_written, num_skipped))
         return output_tsv
 
@@ -185,5 +198,7 @@ class WeebillProfiler:
         return self.annotate(raw_profile_tsv, metapackage, output_annotated_tsv)
 
     def _extract_accession(self, genome_file):
+        if self._viral:
+            return _GENOME_FILE_EXTENSION_REGEX.sub('', os.path.basename(genome_file))
         match = _GENOME_ACCESSION_REGEX.search(genome_file)
         return match.group(1) if match else None

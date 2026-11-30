@@ -125,6 +125,25 @@ class MetapackageReadNameStore:
                 accession_to_taxonomy[accession] = taxonomy
         return accession_to_taxonomy
 
+    def get_taxonomy_by_genome_id(self, genome_ids=None):
+        '''Return a dict of genome ID to taxonomy string, where the genome ID is
+        everything after the '~' in read names formatted '<marker>~<genome ID>', as
+        Lyrebird's are (e.g. phrog_5~IMGVR_UViG_3300045988_083348). If genome_ids is
+        given, only those are returned.'''
+        wanted = set(genome_ids) if genome_ids is not None else None
+        genome_id_to_taxonomy = {}
+        for read_name, taxonomy in self._iterate(
+                "SELECT read_name, taxonomy FROM {}".format(READ_NAME_TAXONOMY_TABLE)):
+            split = read_name.split('~', 1)
+            if len(split) != 2:
+                continue
+            genome_id = split[1]
+            if wanted is not None and genome_id not in wanted:
+                continue
+            if genome_id not in genome_id_to_taxonomy:
+                genome_id_to_taxonomy[genome_id] = taxonomy
+        return genome_id_to_taxonomy
+
     def get_marker_counts_of_species(self, taxons):
         '''Return dict of taxonomy string to marker count'''
         taxon_to_count = {}

@@ -669,6 +669,14 @@ class Metapackage:
         store = MetapackageReadNameStore.acquire(self._sqlite_db_path)
         return store.get_taxonomy_by_genome_accession(accessions)
 
+    def genome_id_to_taxonomy(self, genome_ids=None):
+        '''Return a dict of genome ID (the part of each read name after '~', e.g.
+        IMGVR_UViG_3300045988_083348 in a Lyrebird metapackage) to taxonomy string,
+        derived from the read-name taxonomy store. If genome_ids is given, only those
+        are returned.'''
+        store = MetapackageReadNameStore.acquire(self._sqlite_db_path)
+        return store.get_taxonomy_by_genome_id(genome_ids)
+
     def taxonomy_database_name(self):
         try:
             return self._taxonomy_database_name

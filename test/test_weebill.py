@@ -25,6 +25,9 @@ class _StubMetapackage:
             return dict(self._map)
         return {a: t for a, t in self._map.items() if a in accessions}
 
+    # Lyrebird metapackages are looked up by genome ID; the stub serves both.
+    genome_id_to_taxonomy = genome_accession_to_taxonomy
+
 
 class _RecordingRunner:
     '''Replaces extern.run so the commands built are inspectable, and writes the
@@ -63,6 +66,28 @@ class Tests(unittest.TestCase):
             'gtdb_genomes_reps_r232/database/GCF/000/744/455/GCF_000744455.1_genomic.fna.gz'))
         self.assertEqual('GCA_000309865.1', p._extract_accession('GCA_000309865.1_genomic.fna'))
         self.assertIsNone(p._extract_accession('not_an_accession.fna'))
+
+    def test_extract_accession_viral(self):
+        p = WeebillProfiler(viral=True)
+        self.assertEqual('IMGVR_UViG_637000001_000001', p._extract_accession(
+            '/genomes/IMGVR_UViG_637000001_000001.fa'))
+        self.assertEqual('NC_055920.1', p._extract_accession('/genomes/NC_055920.1.fna'))
+        self.assertEqual('NC_055920.1', p._extract_accession('NC_055920.1.fna.gz'))
+
+    def test_annotate_viral(self):
+        taxonomy = 'd__Viruses;p__Uroviricota;c__Caudoviricetes;o__o1;f__f1;g__g1;s__NC_055920.1'
+        with tempfile.TemporaryDirectory(prefix='singlem-weebill-test') as d:
+            raw = os.path.join(d, 'raw.tsv')
+            with open(raw, 'w') as f:
+                f.write("Sample_file\tGenome_file\tTrue_cov\n")
+                f.write("mock.fq\t/genomes/NC_055920.1.fna\t4.2\n")
+                f.write("mock.fq\t/genomes/IMGVR_UViG_1_1.fa\t1.0\n")
+            out = os.path.join(d, 'annotated.tsv')
+            WeebillProfiler(viral=True).annotate(
+                raw, _StubMetapackage(self.DATABASES, {'NC_055920.1': taxonomy}), out)
+            with open(out) as f:
+                self.assertEqual(
+                    "Sample_file\ttaxonomy\tTrue_cov\nmock.fq\t{}\t4.2\n".format(taxonomy), f.read())
 
     def test_run_from_reads_profiles_reads_directly(self):
         runner = _RecordingRunner()

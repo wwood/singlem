@@ -29,6 +29,15 @@ DEFAULT_JOINT_CONDENSE_ARGUMENTS = {
     'alpha': 1.0,
 }
 
+# How lyrebird pipe condenses once weebill has profiled the reads. Phage lack
+# universal markers, so the joint deconvolution's novel budget cannot be estimated;
+# instead each phage weebill reports is taken at its own coverage, the marker
+# coverage it explains is removed, and only the remainder is condensed as novel.
+# alpha is left to default to 1 from weebill -u's True_cov.
+DEFAULT_VIRAL_WEEBILL_CONDENSE_ARGUMENTS = {
+    'weebill_residual': True,
+}
+
 # Set CSV field limit to deal with pipe --output-extras as per
 # https://github.com/wwood/singlem/issues/89 following
 # https://stackoverflow.com/questions/15063936/csv-error-field-larger-than-field-limit-131072

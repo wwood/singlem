@@ -118,6 +118,12 @@ class Tests(unittest.TestCase):
         self.assertIn('s__Methanobacterium_B sp000744455', d['GCF_000744455.1'])
         self.assertIn('s__Methanobacterium_B lacus', d['GCF_000191585.1'])
 
+    def test_genome_id_to_taxonomy(self):
+        mp = Metapackage.acquire(os.path.join(os.path.dirname(os.path.realpath(__file__)), 'data', 'archaeal_small.v4.smpkg'))
+        d = mp.genome_id_to_taxonomy(['GB_GCA_011042755.1', 'not_a_genome'])
+        self.assertEqual({'GB_GCA_011042755.1':
+            'd__Archaea;p__Thermoproteota;c__Korarchaeia;o__Korarchaeales;f__Korarchaeaceae;g__DRBY01;s__DRBY01 sp011042755'}, d)
+
     def test_metapackage_read_name_store(self):
         with tempfile.TemporaryDirectory(prefix='singlem') as f:
             cmd = "{} metapackage --singlem-packages test/data/4.11.22seqs.gpkg.spkg --nucleotide-sdb test/data/4.11.22seqs.gpkg.spkg.smpkg/22seqs.sdb --metapackage {}/a.smpkg --no-taxon-genome-lengths".format(

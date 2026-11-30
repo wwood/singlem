@@ -66,8 +66,11 @@ def main():
 
     # Reuse pipe args from main
     common_pipe_arguments = pipe_parser.add_argument_group('Common options')
-    # weebill is not supported for viral profiling, so its arguments are left out.
     add_common_pipe_arguments(common_pipe_arguments, extra_args=True, weebill=False)
+    common_pipe_arguments.add_argument('--no-weebill', action='store_true',
+        help="Do not run weebill even if the metapackage bundles a weebill database, so the taxonomic profile comes from the marker genes alone. "
+            "By default, when it does and the input is reads, known phage are profiled by weebill (k-mers) at their own coverage, the marker coverage "
+            "they explain is removed, and only the remainder is condensed as novel phage (as 'lyrebird condense --weebill-residual').")
 
     less_common_pipe_arguments = pipe_parser.add_argument_group('Less common options')
     add_less_common_pipe_arguments(less_common_pipe_arguments, extra_args=True)
@@ -163,6 +166,7 @@ def main():
             max_species_divergence = args.max_species_divergence,
             repair_frameshifts = not args.no_repair_frameshifts,
             max_frameshift_repair_divergence = args.max_frameshift_repair_divergence,
+            no_weebill = args.no_weebill,
         )
 
     elif args.subparser_name=='renew':
