@@ -44,10 +44,29 @@ def genome_key_from_genome_file(genome_file):
     one. Otherwise it is the basename with its last extension removed, which is
     how 'singlem supplement' names genomes ('/x/AMXMAG_0092.fa.gz' ->
     'AMXMAG_0092.fa'). Must agree with genome_key_from_read_name.'''
+    return genome_keys_from_genome_file(genome_file)[0]
+
+
+# Compression suffixes a genome FASTA may carry on top of its FASTA extension.
+_COMPRESSION_EXTENSIONS = ('.gz', '.bz2', '.xz', '.zst')
+
+
+def genome_keys_from_genome_file(genome_file):
+    '''The candidate keys for a genome FASTA file, most preferred first. The first
+    is genome_key_from_genome_file's. When the file is compressed and has no
+    versioned accession, the basename with both the compression and FASTA
+    extensions removed follows, because Lyrebird names reference sequences by
+    genome ID ('/x/NC_055920.1.fna.gz' -> ['NC_055920.1.fna', 'NC_055920.1']),
+    whereas 'singlem supplement' removes only the last extension.'''
     match = _GENOME_ACCESSION_REGEX.search(genome_file)
     if match:
-        return match.group(1)
-    return remove_extension(genome_file)
+        return [match.group(1)]
+    keys = [remove_extension(genome_file)]
+    if genome_file.endswith(_COMPRESSION_EXTENSIONS):
+        stripped = remove_extension(keys[0])
+        if stripped != keys[0]:
+            keys.append(stripped)
+    return keys
 
 READ_NAME_TAXONOMY_TABLE = 'read_name_taxonomy'
 TAXONOMY_MARKER_COUNT_TABLE = 'taxonomy_marker_count'

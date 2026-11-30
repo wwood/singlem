@@ -6,7 +6,7 @@ import shutil
 
 import extern
 
-from .metapackage_read_name_store import genome_key_from_genome_file
+from .metapackage_read_name_store import genome_key_from_genome_file, genome_keys_from_genome_file
 
 # weebill's two-stage databases, the only kind 'weebill profile --two-stage' reads
 # and so the only kind a metapackage may bundle.
@@ -75,7 +75,8 @@ class WeebillProfiler:
         writing Sample_file / taxonomy / True_cov to output_tsv. Each weebill
         genome is matched to the metapackage by its genome key: its versioned
         GCA_/GCF_ accession, or else its FASTA basename as 'singlem supplement'
-        records it.'''
+        records it, or else (for a compressed FASTA) its basename without the
+        compression and FASTA extensions, as Lyrebird records it.'''
         rows = []
         needed = set()
         with open(raw_profile_tsv) as f:
@@ -85,9 +86,9 @@ class WeebillProfiler:
             if fields is None or 'Genome_file' not in fields or coverage_column is None:
                 raise Exception("Unexpected weebill profile format: {}".format(fields))
             for row in reader:
-                genome_key = self._genome_key(row['Genome_file'])
-                rows.append((row.get('Sample_file', ''), genome_key, row[coverage_column], row['Genome_file']))
-                needed.add(genome_key)
+                genome_keys = genome_keys_from_genome_file(row['Genome_file'])
+                rows.append((row.get('Sample_file', ''), genome_keys, row[coverage_column], row['Genome_file']))
+                needed.update(genome_keys)
 
         key_to_taxonomy = metapackage.genome_key_to_taxonomy(needed)
 
@@ -95,11 +96,11 @@ class WeebillProfiler:
         unmatched = []
         with open(output_tsv, 'w') as out:
             out.write('Sample_file\ttaxonomy\t{}\n'.format(coverage_column))
-            for sample, genome_key, coverage, genome_file in rows:
-                taxonomy = key_to_taxonomy.get(genome_key)
+            for sample, genome_keys, coverage, genome_file in rows:
+                taxonomy = next((key_to_taxonomy[k] for k in genome_keys if k in key_to_taxonomy), None)
                 if taxonomy is None:
-                    logging.debug("No metapackage taxonomy for weebill genome {} (genome key {}), skipping".format(
-                        genome_file, genome_key))
+                    logging.debug("No metapackage taxonomy for weebill genome {} (genome keys {}), skipping".format(
+                        genome_file, genome_keys))
                     unmatched.append(genome_file)
                     continue
                 out.write('\t'.join([sample, taxonomy, coverage]) + '\n')

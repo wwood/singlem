@@ -109,6 +109,29 @@ class Tests(unittest.TestCase):
                 self.assertEqual(
                     "Sample_file\ttaxonomy\tTrue_cov\nmock.fq\t{}\t4.2\n".format(taxonomy), f.read())
 
+    def test_annotate_compressed_viral(self):
+        # A compressed Lyrebird genome FASTA keeps its FASTA extension once the
+        # compression extension is removed ('NC_055920.1.fna'), but Lyrebird names
+        # the genome's reference sequences by genome ID ('NC_055920.1').
+        taxonomy = 'd__Viruses;p__Uroviricota;c__Caudoviricetes;o__o1;f__f1;g__g1;s__NC_055920.1'
+        supplemented_taxonomy = 'd__Viruses;p__Uroviricota;c__Caudoviricetes;o__o1;f__f1;g__g1;s__AMX.fa'
+        with tempfile.TemporaryDirectory(prefix='singlem-weebill-test') as d:
+            raw = os.path.join(d, 'raw.tsv')
+            with open(raw, 'w') as f:
+                f.write("Sample_file\tGenome_file\tTrue_cov\n")
+                f.write("mock.fq\t/genomes/NC_055920.1.fna.gz\t4.2\n")
+                f.write("mock.fq\t/genomes/AMX.fa.gz\t1.5\n")
+            out = os.path.join(d, 'annotated.tsv')
+            # The supplement naming ('AMX.fa') is preferred over 'AMX'.
+            WeebillProfiler().annotate(raw, _StubMetapackage(self.DATABASES, {
+                'NC_055920.1': taxonomy,
+                'AMX.fa': supplemented_taxonomy,
+                'AMX': 'wrong'}), out)
+            with open(out) as f:
+                self.assertEqual(
+                    "Sample_file\ttaxonomy\tTrue_cov\nmock.fq\t{}\t4.2\nmock.fq\t{}\t1.5\n".format(
+                        taxonomy, supplemented_taxonomy), f.read())
+
     def test_run_from_reads_profiles_reads_directly(self):
         runner = _RecordingRunner()
         weebill.extern.run = runner

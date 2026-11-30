@@ -1231,8 +1231,9 @@ class WeebillProfile:
 
     @staticmethod
     def read_tsv(path):
-        '''Parse the weebill TSV into {sample: {canonical_key: WeebillHit}}. When the
-        TSV has no recognised sample column, a single None key holds all hits.
+        '''Parse the weebill TSV into {sample: {canonical_key: WeebillHit}}, summing
+        the coverage of rows sharing a species. When the TSV has no recognised
+        sample column, a single None key holds all hits.
 
         The sample column carries weebill's Sample_file (e.g. a read file path such
         as "reads/mock.r1.fq"), while SingleM sample IDs are derived from the same
@@ -1263,7 +1264,14 @@ class WeebillProfile:
                 if sample not in sample_to_hits:
                     sample_to_hits[sample] = {}
                 key = _canonical_species_key(taxonomy)
-                sample_to_hits[sample][key] = WeebillHit(taxonomy.strip(), eff_cov)
+                existing = sample_to_hits[sample].get(key)
+                if existing is None:
+                    sample_to_hits[sample][key] = WeebillHit(taxonomy.strip(), eff_cov)
+                else:
+                    # Several genomes of one species (e.g. a supplemented genome
+                    # alongside an existing one) each get a row, so the species'
+                    # coverage is their sum.
+                    existing.eff_cov += eff_cov
         return sample_to_hits
 
 def _tmean(data, proportiontocut):

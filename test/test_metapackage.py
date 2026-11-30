@@ -132,6 +132,10 @@ class Tests(unittest.TestCase):
         self.assertEqual('NC_055920.1', genome_key_from_genome_file('/genomes/NC_055920.1.fna'))
         self.assertEqual('IMGVR_UViG_637000001_000001', genome_key_from_read_name('phrog_5~IMGVR_UViG_637000001_000001'))
         self.assertEqual('IMGVR_UViG_637000001_000001', genome_key_from_genome_file('/genomes/IMGVR_UViG_637000001_000001.fa'))
+        from singlem.metapackage_read_name_store import genome_keys_from_genome_file
+        self.assertEqual(['NC_055920.1.fna', 'NC_055920.1'], genome_keys_from_genome_file('/genomes/NC_055920.1.fna.gz'))
+        self.assertEqual(['NC_055920.1'], genome_keys_from_genome_file('/genomes/NC_055920.1.fna'))
+        self.assertEqual(['GCA_011373445.1'], genome_keys_from_genome_file('/d/GCA_011373445.1_genomic.fna.gz'))
 
     def test_genome_key_to_taxonomy(self):
         if not os.path.exists(self.REGIME3_METAPACKAGE):
