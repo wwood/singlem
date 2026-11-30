@@ -138,9 +138,13 @@ rule create_Lyrebird_metapackage:
     input:
         packages = expand(output_dir + "/chainsaw/{spkg}.spkg", spkg=hmms_and_names.index),
         sdb = output_dir + "/taxonomy/transcripts.sdb",
+        # Built by weebill_db.smk
+        weebill_db = output_dir + "/weebill/" + config.get("weebill_db_name", "lyrebird_viral") + ".syl2db",
     output:
         metapackage = directory(output_dir + "/metapackage/" + config["output_metapackage"]),
         done = output_dir + "/metapackage.done"
+    params:
+        weebill_c = config.get("weebill_c", 100),
     log:
         logs_dir + "/metapackage.log"
     threads: 1
@@ -156,6 +160,8 @@ rule create_Lyrebird_metapackage:
         "--no-taxon-genome-lengths "
         "--makeidx-sensitivity-params '--sensitive ' "
         "--calculate-average-num-genes-per-species "
+        "--weebill-db {input.weebill_db} "
+        "--weebill-c {params.weebill_c} "
         "--metapackage {output.metapackage} "
         "--threads {threads} "
         "&> {log}; "
