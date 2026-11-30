@@ -8,6 +8,18 @@ Update config.yaml
 Run `snakemake --cores 64 --use-conda`
 """
 
+# TODO: Reference sequences in the spkgs should be named like standard SingleM's,
+# '<marker>~<genome>‡<gene>' (as 'singlem supplement' writes them), so that the
+# genome a sequence came from is delimited by the '‡' and can be recovered
+# reliably by genome_key_from_read_name in singlem/metapackage_read_name_store.py.
+# Lyrebird metapackages instead name them '<marker>~<genome ID>', which is only
+# matched to weebill genomes by a final fallback that takes everything after the
+# '~'. Naming with the '‡' has not yet been implemented here, so croak rather than
+# build another metapackage in the old format.
+raise Exception(
+    "3_build_mpkg.smk should name reference sequences '<marker>~<genome>‡<gene>' like standard "
+    "SingleM, but this has not yet been implemented. See the note at the top of 3_build_mpkg.smk.")
+
 import pandas as pd
 import os
 # import shutil
