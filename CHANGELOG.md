@@ -25,6 +25,10 @@
 * `update_metapackage`: Always build the weebill database from `gtdb_genome_reps`, and source weebill from bioconda rather than requiring it on the `PATH` by hand.
 * `summarise`: Add `--output-cami-iii-gtdb-profile`, which converts a taxonomic profile into the [CAMI III GTDB taxonomic profiling format](https://cami-challenge.org/file-formats/#taxonomic-profiling), for benchmarking against other profilers with e.g. OPAL. Requires `--input-taxonomic-profiles`.
 
+* `pipe`/`query`/`appraise`: Open SingleM sequence databases (`.sdb`) read-only and immutable, so SQLite takes no file locks. This should fix `sqlite3.OperationalError: disk I/O error` on HPC filesystems where locking does not work, such as some Lustre and BeeGFS mounts on cluster compute nodes (#293).
+* `pipe`/`query`: Fix multiple threads sharing one database connection when looking up hits with smafa-naive, which is not thread-safe. Each thread now uses its own connection.
+* `query`/`makedb`: Fix `--threads` being read as a string, which made `query --threads N` crash for any N.
+
 ## v0.21.4
 
 * `pipe`: Avoid a potential deadlock during DIAMOND prefiltering of large metagenomes by safely capturing DIAMOND's stderr output.

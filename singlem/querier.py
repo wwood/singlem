@@ -559,7 +559,13 @@ class Querier:
             ).where(Otu.marker_id == int(marker_id))
 
             hits = {}
-            for row in sdb.sqlalchemy_connection.execute(query2):
+            # This method is called from multiple threads in
+            # query_by_sequence_similarity_with_smafa_naive, and SQLAlchemy
+            # connections are not thread-safe, so use a fresh connection
+            # rather than the shared sdb.sqlalchemy_connection.
+            with sdb.engine.connect() as connection:
+                rows = connection.execute(query2).fetchall()
+            for row in rows:
                 otu = OtuTableEntry()
                 otu.marker = marker
                 otu.sample_name = row.sample_name

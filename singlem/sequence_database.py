@@ -8,9 +8,12 @@ import json
 import itertools
 import csv
 import extern
+import threading
+import pathlib
 import numpy as np
 
 from sqlalchemy import create_engine, select, distinct
+from sqlalchemy.pool import NullPool
 
 import Bio.Data.CodonTable
 
@@ -41,20 +44,37 @@ class SequenceDatabase:
 
     _marker_cache = None
     _taxonomy_cache = None
+    # Caches may be first requested from several query threads at once, so
+    # guard loading so it only happens once.
+    _cache_lock = threading.Lock()
 
     def get_marker_via_cache(self, marker_id):
         if self._marker_cache is None:
-            logging.info('Loading marker cache')
-            with self.engine.connect() as conn:
-                self._marker_cache = Marker.generate_python_index(conn)
+            with self._cache_lock:
+                if self._marker_cache is None:
+                    logging.info('Loading marker cache')
+                    with self.engine.connect() as conn:
+                        self._marker_cache = Marker.generate_python_index(conn)
         return self._marker_cache[marker_id]
 
     def get_taxonomy_via_cache(self, taxonomy_id):
         if self._taxonomy_cache is None:
-            logging.debug('Loading taxonomy cache')
-            with self.engine.connect() as conn:
-                self._taxonomy_cache = Taxonomy.generate_python_index(conn)
+            with self._cache_lock:
+                if self._taxonomy_cache is None:
+                    logging.debug('Loading taxonomy cache')
+                    with self.engine.connect() as conn:
+                        self._taxonomy_cache = Taxonomy.generate_python_index(conn)
         return self._taxonomy_cache[taxonomy_id]
+
+    @staticmethod
+    def _connect_read_only(sqlite_file):
+        '''Open sqlite_file read-only and immutable.
+
+        An acquired DB is only ever read, so mark it immutable. That way
+        SQLite does no file locking, which fails with "disk I/O error" on
+        some network/parallel filesystems (see issue #293).'''
+        uri = pathlib.Path(os.path.abspath(sqlite_file)).as_uri() + "?mode=ro&immutable=1"
+        return sqlite3.connect(uri, uri=True, check_same_thread=False)
 
     def add_sequence_db(self, marker_name, db_path, index_format, sequence_type):
         if index_format == SMAFA_NAIVE_INDEX_FORMAT:
@@ -117,7 +137,17 @@ class SequenceDatabase:
             raise Exception("Unexpected SingleM DB version found: {}".format(found_version))
 
         db.sqlite_file = os.path.join(path, SequenceDatabase.SQLITE_DB_NAME)
-        db.engine = create_engine("sqlite:///" + db.sqlite_file)
+        if not os.path.exists(db.sqlite_file):
+            # Opening read-only would otherwise give an unhelpful error.
+            raise Exception("SingleM database SQLite file not found: {}".format(db.sqlite_file))
+        # NullPool so that each worker thread that calls engine.connect() gets
+        # its own SQLite connection - connections are cheap to open since the
+        # DB is immutable.
+        sqlite_file = db.sqlite_file
+        db.engine = create_engine(
+            "sqlite://",
+            creator=lambda: SequenceDatabase._connect_read_only(sqlite_file),
+            poolclass=NullPool)
         db.sqlalchemy_connection = db.engine.connect()
 
         smafa_naive_nucleotide_index_files = glob.glob("%s/nucleotide_indices_smafa_naive/*" % path)
