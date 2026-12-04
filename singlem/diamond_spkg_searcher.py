@@ -49,9 +49,14 @@ class DiamondSpkgSearcher:
             for file in forward_read_files
         ]
 
-        if reverse_read_files is None:
+        if reverse_read_files is None or self._num_threads == 1:
+            # With one thread, run the searches one after the other, so that
+            # only one CPU is used.
             fwds = self._prefilter(dmnd, forward_read_files, False, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts)
-            return (fwds, None)
+            revs = None
+            if reverse_read_files is not None:
+                revs = self._prefilter(dmnd, reverse_read_files, True, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts)
+            return (fwds, revs)
 
         # Search the forward and reverse reads at the same time. A single
         # DIAMOND blastx against the (small) prefilter database leaves many of
