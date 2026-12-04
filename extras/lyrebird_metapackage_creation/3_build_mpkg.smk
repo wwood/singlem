@@ -73,12 +73,16 @@ rule create_draft_metapackage:
         runtime = 24 * 2 * 60
     conda:
         "singlem"
+    # The prefilter is run without --target-indexed (so no seed index is built
+    # with --makeidx-sensitivity-params): against this small prefilter DB that
+    # made the prefilter ~4x slower, and dropping it changed the profile less
+    # than run-to-run noise.
     shell:
         "singlem metapackage "
         "--singlem-packages {input.packages} "
         "--no-nucleotide-sdb "
         "--no-taxon-genome-lengths "
-        "--makeidx-sensitivity-params '--sensitive ' "
+        "--diamond-prefilter-performance-parameters '--block-size 0.5 -c1 --sensitive' "
         "--metapackage {output.metapackage} "
         "--threads {threads} "
         "&> {log}; "
@@ -165,12 +169,16 @@ rule create_Lyrebird_metapackage:
         runtime = 24 * 2 * 60
     conda:
         "singlem"
+    # The prefilter is run without --target-indexed (so no seed index is built
+    # with --makeidx-sensitivity-params): against this small prefilter DB that
+    # made the prefilter ~4x slower, and dropping it changed the profile less
+    # than run-to-run noise.
     shell:
         "singlem metapackage "
         "--singlem-packages {input.packages} "
         "--nucleotide-sdb {input.sdb} "
         "--no-taxon-genome-lengths "
-        "--makeidx-sensitivity-params '--sensitive ' "
+        "--diamond-prefilter-performance-parameters '--block-size 0.5 -c1 --sensitive' "
         "--calculate-average-num-genes-per-species "
         "--weebill-db {input.weebill_db} "
         "--weebill-c {params.weebill_c} "
