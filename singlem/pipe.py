@@ -722,6 +722,12 @@ class SearchPipe:
         otu_table_object = OtuTable()
         package_to_taxonomy_bihash = {}
 
+        # Read each sample's full query sequences once here, rather than once
+        # for each package's readset, since that is O(packages x hits).
+        if diamond_forward_qseqs:
+            (diamond_forward_qseqs, diamond_reverse_qseqs) = self._read_full_query_sequences(
+                extracted_reads, analysing_pairs, diamond_forward_qseqs, diamond_reverse_qseqs)
+
         for readset in extracted_reads:
             self._process_taxonomically_assigned_reads(
                 # inputs
@@ -742,6 +748,41 @@ class SearchPipe:
                 )
 
         return otu_table_object
+
+    @staticmethod
+    def _read_full_query_sequences(extracted_reads, analysing_pairs, forward_qseq_paths, reverse_qseq_paths):
+        '''Read the full query sequences of each sample from the prefilter's
+        output, keeping only those of reads that ended up in a window.
+
+        Returns (forward, reverse) where each is a dict of sample name to dict
+        of read name to sequence, and reverse is None unless analysing pairs.'''
+        def names_needed(readsets):
+            needed = {}
+            for readset in readsets:
+                names = needed.setdefault(readset.sample_name, set())
+                for s in readset.unknown_sequences:
+                    names.add(s.name.split('••')[0])
+            return needed
+
+        def read(paths, needed):
+            sequences = {}
+            for (sample_name, path) in paths.items():
+                wanted = needed.get(sample_name, set())
+                seqs = {}
+                if len(wanted) > 0:
+                    with open(path) as f:
+                        for (name, seq, _) in SeqReader().readfq(f):
+                            if name in wanted:
+                                seqs[name] = seq
+                sequences[sample_name] = seqs
+            return sequences
+
+        if analysing_pairs:
+            forward = read(forward_qseq_paths, names_needed(r[0] for r in extracted_reads))
+            reverse = read(reverse_qseq_paths, names_needed(r[1] for r in extracted_reads))
+            return (forward, reverse)
+        else:
+            return (read(forward_qseq_paths, names_needed(extracted_reads)), None)
 
     def _find_and_extract_reads_by_hmmsearch(self,
         hmms, forward_read_files, reverse_read_files,
@@ -886,9 +927,9 @@ class SearchPipe:
                     # The names here are e.g.
                     # 'HWI-ST1243:156:D1K83ACXX:7:1106:18671:79482••2524614704',
                     # whereas the full sequences are named without the ••marker.
-                    forward_full_qseqs = SeqReader().read_nucleotide_sequences(diamond_forward_qseqs[sample_name])
+                    forward_full_qseqs = diamond_forward_qseqs[sample_name]
                     if analysing_pairs:
-                        reverse_full_qseqs = SeqReader().read_nucleotide_sequences(diamond_reverse_qseqs[sample_name])
+                        reverse_full_qseqs = diamond_reverse_qseqs[sample_name]
                         sides = [(readset[0], forward_full_qseqs), (readset[1], reverse_full_qseqs)]
                     else:
                         sides = [(readset, forward_full_qseqs)]
