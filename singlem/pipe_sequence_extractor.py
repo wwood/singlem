@@ -158,17 +158,18 @@ def _align_proteins_to_hmm(protein_sequences, hmm_file):
 
 def _filter_sequences_through_hmmsearch(
     singlem_package,
-    prefilter_result,
+    package_prefilter_result,
     min_orf_length,
     translation_table,
     evalue):
     """Return a generator of Sequence objects that match one or more of the
-    search HMMs in the graftm_package. To save RAM, the full set of sequences is
-    never read in.
+    search HMMs in the graftm_package.
+
+    package_prefilter_result is a PackagePrefilterResult, so holds only the
+    prefilter hits to this package.
     """
     
     graftm_package = singlem_package.graftm_package()
-    target_sequence_ids = set(singlem_package.get_sequence_ids())
 
     # Can re-use HmmSearcher, useful for when there is >1 search HMM
     searcher = HmmSearcher(len(graftm_package.search_hmm_paths()), '--domE {}'.format(evalue))
@@ -177,8 +178,10 @@ def _filter_sequences_through_hmmsearch(
         tempfile.NamedTemporaryFile(prefix='singlem_hmmsearch') for _ in graftm_package.search_hmm_paths()
     ])
     with tempfile.NamedTemporaryFile(prefix='singlem_hmmsearch_input') as input_tf:
-        count, example = _generate_package_specific_fasta_input(target_sequence_ids, prefilter_result, input_tf)
-        logging.debug("Running {} sequences through HMMSEARCH e.g. {}".format(count, example))
+        count = len(package_prefilter_result.sequences)
+        for (qseqid, seq) in package_prefilter_result.sequences:
+            input_tf.write(">{}\n{}\n".format(qseqid, seq).encode())
+        logging.debug("Running {} sequences through HMMSEARCH".format(count))
         input_tf.flush()
         if count == 0:
             return
@@ -196,33 +199,50 @@ def _filter_sequences_through_hmmsearch(
         for orfm_seq_id in StreamingHMMSearchResult.yield_from_hmmsearch_table(output_tempfile.name):
             seqs_to_extract.add(OrfMUtils().un_orfm_name(orfm_seq_id))
 
-    for (qseqid, seq) in _yield_target_sequences(target_sequence_ids, prefilter_result):
+    for (qseqid, seq) in package_prefilter_result.sequences:
         if qseqid in seqs_to_extract:
             yield Sequence(qseqid, seq)
 
-def _yield_target_sequences(target_sequence_ids, prefilter_result):
-    with open(prefilter_result.query_sequences_file) as f:
+
+class PackagePrefilterResult:
+    '''The part of a DiamondSearchResult (one sample) whose best hit was to one
+    package, so that only that part needs to be sent to the process extracting
+    reads for that package.'''
+    def __init__(self):
+        self.sequences = [] # list of (qseqid, truncated sequence)
+        self.query_sequence_lengths = {}
+        self.unaligned_sequence_variants = {}
+
+
+def split_prefilter_result_by_package(diamond_search_result, sequence_id_to_package_indices, num_packages):
+    '''Split a DiamondSearchResult into a PackagePrefilterResult for each
+    package, reading its query sequences file once. Hits whose best hit is not
+    to any of the packages are dropped.
+
+    sequence_id_to_package_indices: dict of the ID of each sequence in the
+    packages' unaligned sequence databases to the indices of the packages it
+    is in.
+
+    Returns a list of PackagePrefilterResult, in the order of the package
+    indices.'''
+    results = [PackagePrefilterResult() for _ in range(num_packages)]
+    best_hits = diamond_search_result.best_hits
+    if len(best_hits) == 0:
+        return results
+    lengths = diamond_search_result.query_sequence_lengths
+    variants = diamond_search_result.unaligned_sequence_variants
+    with open(diamond_search_result.query_sequences_file) as f:
         for (qseqid, seq, _) in SeqReader().readfq(f):
-            if prefilter_result.best_hits[qseqid] in target_sequence_ids:
-                yield (qseqid, seq)
-
-def _generate_package_specific_fasta_input(
-    target_sequence_ids, prefilter_result, output_io):
-    """Write sequences that are in the prefilter result that match the singlem
-    package to output_io.
-    """
-    
-    count = 0
-    example = None
-
-
-    for (qseqid, seq) in _yield_target_sequences(target_sequence_ids, prefilter_result):
-        count += 1
-        if example is not None:
-            example = qseqid
-        output_io.write(">{}\n{}\n".format(qseqid, seq).encode())
-
-    return count, example
+            package_indices = sequence_id_to_package_indices.get(best_hits[qseqid])
+            if package_indices is None:
+                continue
+            for package_index in package_indices:
+                r = results[package_index]
+                r.sequences.append((qseqid, seq))
+                r.query_sequence_lengths[qseqid] = lengths[qseqid]
+                if qseqid in variants:
+                    r.unaligned_sequence_variants[qseqid] = variants[qseqid]
+    return results
 
 
 # Function to chunk sequences by max bp
@@ -254,7 +274,7 @@ def _extract_reads_by_diamond_for_package_and_sample(prefilter_result, spkg,
     sample_name, min_orf_length, include_inserts, translation_table, hmmsearch_evalue):
 
     # Happens when there is no hits
-    if len(prefilter_result.best_hits) == 0:
+    if len(prefilter_result.sequences) == 0:
         # Add something so that when analysing pairs and one side has no hits, indexing errors don't happen.
         return ExtractedReadSet(
             sample_name, spkg,
@@ -294,6 +314,7 @@ def _extract_reads_by_diamond_for_package_and_sample(prefilter_result, spkg,
     sequence_chunks = chunk_sequences_by_bp(sequences, soft_max_bp_per_chunk)
 
     logging.debug("[PID: {}] Processing {} chunks".format(pid, len(sequence_chunks)))
+    nucleotide_sequence_hash = {s.name: s.seq for s in sequences}
     for chunk_sequences in sequence_chunks:
         # create temporary files to store input seqs and output alignment
         with tempfile.NamedTemporaryFile(prefix='singlem_hmmalign') as output_tempfile, \
@@ -331,7 +352,6 @@ def _extract_reads_by_diamond_for_package_and_sample(prefilter_result, spkg,
             logging.debug("[PID: {}] No aligned sequences found for this HMM".format(pid))
 
         # Extract OTU sequences
-        nucleotide_sequence_hash = {s.name: s.seq for s in sequences}
         logging.debug("[PID: {}] First sequence: {} / {}".format(pid, protein_alignment[0].name, protein_alignment[0].seq))
         # Window sequences must be found for each chunk, otherwise the
         # alignments won't line up re insert characters, between chunks.
@@ -357,6 +377,35 @@ def _extract_reads_by_diamond_for_package_and_sample(prefilter_result, spkg,
         sample_name, spkg,
         sequences, [], window_seqs
     )
+
+
+def _package_sequence_ids(spkg):
+    return spkg.get_sequence_ids()
+
+
+def sequence_id_to_package_indices(singlem_packages, pool=None):
+    '''Return a dict of the ID of each sequence in the packages' unaligned
+    sequence databases to a list of the indices (in singlem_packages) of the
+    packages it is in.'''
+    if pool is None:
+        package_sequence_ids = map(_package_sequence_ids, singlem_packages)
+    else:
+        package_sequence_ids = pool.map(_package_sequence_ids, singlem_packages)
+    mapping = {}
+    for (i, sequence_ids) in enumerate(package_sequence_ids):
+        for sequence_id in sequence_ids:
+            mapping.setdefault(sequence_id, []).append(i)
+    return mapping
+
+
+class _CompletedResult:
+    '''Stands in for a multiprocessing AsyncResult when there is no work to
+    send to the pool.'''
+    def __init__(self, result):
+        self._result = result
+
+    def get(self):
+        return self._result
 
 
 class PipeSequenceExtractor:
@@ -448,13 +497,16 @@ class PipeSequenceExtractor:
         num_packages = len(singlem_package_database.singlem_packages)
         total_work_units = num_samples * num_packages
 
+        sequence_id_to_package_indices_map = sequence_id_to_package_indices(
+            list(singlem_package_database), pool)
+
         logging.debug("Aligning and extracting forward reads ..")
         logging.debug("Extracting reads from {} forward search results".format(len(diamond_forward_search_results)))
         forward_extraction_process_lists_per_sample = []
         for diamond_search_result in diamond_forward_search_results:
             extraction_processes = self._extract_relevant_reads_from_diamond_prefilter_from_one_search_result(
-                pool, singlem_package_database, diamond_search_result, include_inserts, min_orf_length, translation_table, hmmsearch_evalue
-            )
+                pool, singlem_package_database, diamond_search_result, include_inserts, min_orf_length, translation_table, hmmsearch_evalue,
+                sequence_id_to_package_indices_map)
             forward_extraction_process_lists_per_sample.append(extraction_processes)
 
         logging.debug("Aligning and extracting reverse reads ..")
@@ -462,8 +514,8 @@ class PipeSequenceExtractor:
         if analysing_pairs:
             for diamond_search_result in diamond_reverse_search_results:
                 extraction_processes = self._extract_relevant_reads_from_diamond_prefilter_from_one_search_result(
-                    pool, singlem_package_database, diamond_search_result, include_inserts, min_orf_length, translation_table, hmmsearch_evalue
-                )
+                    pool, singlem_package_database, diamond_search_result, include_inserts, min_orf_length, translation_table, hmmsearch_evalue,
+                    sequence_id_to_package_indices_map)
                 reverse_extraction_process_lists_per_sample.append(extraction_processes)
 
         # Could pickle the extracted reads an instead return a list of the files 
@@ -520,39 +572,43 @@ class PipeSequenceExtractor:
         include_inserts, 
         min_orf_length, 
         translation_table, 
-        hmmsearch_evalue):
+        hmmsearch_evalue,
+        sequence_id_to_package_indices):
         '''Return results for one search result (sample). If pool is a
         multiprocessing pool, run individual extractions with that, otherwise it
         should be None, which means just run each extraction serially without
         invoking multiprocessing at all.
 
-        Returns array of ExtractedReadSet objects or multiprocessing processes
-        that yield those objects.
+        Returns array of ExtractedReadSet objects or objects with a get() method
+        that yields those objects.
         '''
 
         # Determine sample name. In order to have compatible sample names with
         # the hmmsearch mode, remove filename suffixes.
         sample_name = diamond_search_result.sample_name()
 
-        # TODO: I think there are some efficiency gains to be made here as many 
-        # of the processes started here have no reads and just exit.
-        # This requires starting up processes for no reason.
-        # Would just need to check if there are any reads for the singlem 
-        # package before starting the process.
-
+        # Split the prefilter result by package once here, so each extraction
+        # is sent only its own hits, rather than each re-reading all of them.
+        singlem_packages = list(singlem_package_database)
+        package_results = split_prefilter_result_by_package(
+            diamond_search_result, sequence_id_to_package_indices, len(singlem_packages))
 
         # Align each read via hmmsearch and pick windowed sequences
         extraction_of_read_set_processes = []
-        for spkg in singlem_package_database:
+        for (spkg, package_result) in zip(singlem_packages, package_results):
             if pool is None:
                 extraction_of_read_set_processes.append(
                     _extract_reads_by_diamond_for_package_and_sample(
-                        diamond_search_result, spkg, sample_name, min_orf_length, include_inserts, translation_table, hmmsearch_evalue))
+                        package_result, spkg, sample_name, min_orf_length, include_inserts, translation_table, hmmsearch_evalue))
+            elif len(package_result.sequences) == 0:
+                # No need to start a process just to return nothing.
+                extraction_of_read_set_processes.append(_CompletedResult(
+                    ExtractedReadSet(sample_name, spkg, [], [], [])))
             else:
                 extraction_of_read_set_processes.append(
                     pool.apply_async(
                         _extract_reads_by_diamond_for_package_and_sample, args=(
-                    diamond_search_result, spkg, sample_name, min_orf_length, include_inserts, translation_table, hmmsearch_evalue)))
+                    package_result, spkg, sample_name, min_orf_length, include_inserts, translation_table, hmmsearch_evalue)))
 
         return extraction_of_read_set_processes
 

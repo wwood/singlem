@@ -6,6 +6,7 @@ import threading
 import time
 import extern
 
+from concurrent.futures import ThreadPoolExecutor
 from subprocess import Popen, PIPE
 
 from .utils import FastaNameToSampleName
@@ -48,10 +49,23 @@ class DiamondSpkgSearcher:
             for file in forward_read_files
         ]
 
-        fwds = self._prefilter(dmnd, forward_read_files, False, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts)
-        revs = None
-        if reverse_read_files != None:
-            revs = self._prefilter(dmnd, reverse_read_files, True, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts)
+        if reverse_read_files is None:
+            fwds = self._prefilter(dmnd, forward_read_files, False, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts)
+            return (fwds, None)
+
+        # Search the forward and reverse reads at the same time. A single
+        # DIAMOND blastx against the (small) prefilter database leaves many of
+        # its threads idle much of the time, so running two at once finishes
+        # sooner than running them one after the other.
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            forward_future = executor.submit(
+                self._prefilter, dmnd, forward_read_files, False, performance_parameters, sample_names,
+                min_orf_length, context_window, repair_frameshifts)
+            reverse_future = executor.submit(
+                self._prefilter, dmnd, reverse_read_files, True, performance_parameters, sample_names,
+                min_orf_length, context_window, repair_frameshifts, show_animation=False)
+            fwds = forward_future.result()
+            revs = reverse_future.result()
 
         return (fwds, revs)
 
@@ -68,7 +82,7 @@ class DiamondSpkgSearcher:
             sys.stderr.flush()
             time.sleep(0.1)
 
-    def _prefilter(self, diamond_database, read_files, is_reverse_reads, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts):
+    def _prefilter(self, diamond_database, read_files, is_reverse_reads, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts, show_animation=True):
         '''Find all reads that match the DIAMOND database in the
         singlem_package database.
         Parameters
@@ -139,7 +153,7 @@ class DiamondSpkgSearcher:
             num_frameshifts_repaired = 0
             num_reads_with_frameshifts = 0
             unaligned_sequence_variants = {}
-            do_logging = not sys.stderr.isatty() or logging.getLogger().level != logging.INFO
+            do_logging = not show_animation or not sys.stderr.isatty() or logging.getLogger().level != logging.INFO
             if not do_logging:
                 # Start animation thread
                 stop_animation = threading.Event()
@@ -286,8 +300,8 @@ class DiamondSpkgSearcher:
                 if not do_logging:
                     stop_animation.set()
                     animation_thread.join(timeout=1)
-                sys.stderr.write('\r' + ' ' * 80 + '\r')
-                sys.stderr.flush()
+                    sys.stderr.write('\r' + ' ' * 80 + '\r')
+                    sys.stderr.flush()
                 
                 # check for non-zero return code
                 return_code = proc.wait()
