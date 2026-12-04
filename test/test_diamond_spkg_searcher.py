@@ -169,36 +169,75 @@ class DiamondSpkgSearcherTests(unittest.TestCase):
             output = self._run_prefilter_on_one_hit(tempdir, line, True)
         self.assertEqual(sequence, output.split('\n')[1])
 
-    def _max_concurrent_prefilters(self, num_threads):
+    def _run_fake_searches(self, num_threads, forward_files, reverse_files, fail_on=None):
         import threading
         import time
         lock = threading.Lock()
-        state = {'running': 0, 'max': 0}
+        state = {'running': 0, 'max': 0, 'started': []}
+        self.fake_search_state = state
 
-        def fake_prefilter(*args, **kwargs):
+        def fake_prefilter_one(diamond_database, file, sample_name, prefilter_dir, *args, **kwargs):
             with lock:
                 state['running'] += 1
                 state['max'] = max(state['max'], state['running'])
-            time.sleep(0.2)
-            with lock:
-                state['running'] -= 1
-            return []
+                state['started'].append(file)
+            try:
+                time.sleep(0.2)
+                if file == fail_on:
+                    raise Exception("DIAMOND failed on {}".format(file))
+                return (file, os.path.basename(prefilter_dir))
+            finally:
+                with lock:
+                    state['running'] -= 1
 
         with tempfile.TemporaryDirectory() as tempdir:
             searcher = DiamondSpkgSearcher(num_threads=num_threads, working_directory=tempdir)
-            with patch.object(searcher, '_prefilter', side_effect=fake_prefilter):
-                (fwds, revs) = searcher.run_diamond(
-                    [], ['sample_1.fq'], ['sample_2.fq'], '', 'db.dmnd', 72, None, False)
-        self.assertEqual([], fwds)
-        self.assertEqual([], revs)
-        return state['max']
+            with patch.object(searcher, '_prefilter_one', side_effect=fake_prefilter_one):
+                results = searcher.run_diamond(
+                    [], forward_files, reverse_files, '', 'db.dmnd', 72, None, False)
+        return results, state
 
     def test_paired_prefilters_run_one_at_a_time_with_one_thread(self):
-        self.assertEqual(1, self._max_concurrent_prefilters(1))
+        (fwds, revs), state = self._run_fake_searches(1, ['a_1.fq'], ['a_2.fq'])
+        self.assertEqual(1, state['max'])
+        self.assertEqual([('a_1.fq', 'prefilter_forward')], fwds)
+        self.assertEqual([('a_2.fq', 'prefilter_reverse')], revs)
 
     def test_paired_prefilters_run_concurrently_with_several_threads(self):
-        self.assertEqual(2, self._max_concurrent_prefilters(2))
+        (fwds, revs), state = self._run_fake_searches(2, ['a_1.fq'], ['a_2.fq'])
+        self.assertEqual(2, state['max'])
+        self.assertEqual([('a_1.fq', 'prefilter_forward')], fwds)
+        self.assertEqual([('a_2.fq', 'prefilter_reverse')], revs)
 
+    def test_single_ended_samples_run_concurrently_two_at_a_time(self):
+        files = ['a.fq', 'b.fq', 'c.fq', 'd.fq', 'e.fq']
+        (fwds, revs), state = self._run_fake_searches(8, files, None)
+        self.assertEqual(2, state['max'])
+        self.assertEqual([(f, 'prefilter_forward') for f in files], fwds)
+        self.assertIsNone(revs)
+
+    def test_single_ended_samples_run_one_at_a_time_with_one_thread(self):
+        (fwds, revs), state = self._run_fake_searches(1, ['a.fq', 'b.fq'], None)
+        self.assertEqual(1, state['max'])
+        self.assertEqual([('a.fq', 'prefilter_forward'), ('b.fq', 'prefilter_forward')], fwds)
+
+    def test_paired_samples_results_stay_in_order(self):
+        (fwds, revs), state = self._run_fake_searches(
+            4, ['a_1.fq', 'b_1.fq', 'c_1.fq'], ['a_2.fq', 'b_2.fq', 'c_2.fq'])
+        self.assertEqual(2, state['max'])
+        self.assertEqual(['a_1.fq', 'b_1.fq', 'c_1.fq'], [f for (f, _) in fwds])
+        self.assertEqual(['a_2.fq', 'b_2.fq', 'c_2.fq'], [f for (f, _) in revs])
+        self.assertEqual({'prefilter_reverse'}, set(d for (_, d) in revs))
+
+    def test_failed_search_raises_and_does_not_start_waiting_searches(self):
+        files = ['a.fq', 'b.fq', 'c.fq', 'd.fq', 'e.fq', 'f.fq']
+        with self.assertRaisesRegex(Exception, 'DIAMOND failed on a.fq'):
+            self._run_fake_searches(8, files, None, fail_on='a.fq')
+        # a.fq and b.fq start together; at most one more starts in the slot a.fq
+        # frees before its failure is seen, and the rest never start.
+        started = self.fake_search_state['started']
+        self.assertEqual(['a.fq', 'b.fq'], started[:2])
+        self.assertLessEqual(len(started), 3)
 
 if __name__ == '__main__':
     unittest.main()
