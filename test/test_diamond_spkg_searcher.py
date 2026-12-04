@@ -169,6 +169,36 @@ class DiamondSpkgSearcherTests(unittest.TestCase):
             output = self._run_prefilter_on_one_hit(tempdir, line, True)
         self.assertEqual(sequence, output.split('\n')[1])
 
+    def _max_concurrent_prefilters(self, num_threads):
+        import threading
+        import time
+        lock = threading.Lock()
+        state = {'running': 0, 'max': 0}
+
+        def fake_prefilter(*args, **kwargs):
+            with lock:
+                state['running'] += 1
+                state['max'] = max(state['max'], state['running'])
+            time.sleep(0.2)
+            with lock:
+                state['running'] -= 1
+            return []
+
+        with tempfile.TemporaryDirectory() as tempdir:
+            searcher = DiamondSpkgSearcher(num_threads=num_threads, working_directory=tempdir)
+            with patch.object(searcher, '_prefilter', side_effect=fake_prefilter):
+                (fwds, revs) = searcher.run_diamond(
+                    [], ['sample_1.fq'], ['sample_2.fq'], '', 'db.dmnd', 72, None, False)
+        self.assertEqual([], fwds)
+        self.assertEqual([], revs)
+        return state['max']
+
+    def test_paired_prefilters_run_one_at_a_time_with_one_thread(self):
+        self.assertEqual(1, self._max_concurrent_prefilters(1))
+
+    def test_paired_prefilters_run_concurrently_with_several_threads(self):
+        self.assertEqual(2, self._max_concurrent_prefilters(2))
+
 
 if __name__ == '__main__':
     unittest.main()
