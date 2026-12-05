@@ -75,8 +75,22 @@ class DiamondSpkgSearcher:
             # at a time (~1/3 less time). More than two at once gained little more
             # and each DIAMOND process takes its own memory. No spinner is shown,
             # since two would overwrite each other.
+            failed = threading.Event()
+
+            def search_unless_failed(*s):
+                # Once one search fails, start no more. Set before this worker
+                # can take another search, so none slip in before the
+                # failure is seen by the main thread.
+                if failed.is_set():
+                    raise Exception("Not starting DIAMOND on {} since another search failed".format(s[0]))
+                try:
+                    return search(*s, show_animation=False)
+                except BaseException:
+                    failed.set()
+                    raise
+
             with ThreadPoolExecutor(max_workers=CONCURRENT_PREFILTER_SEARCHES) as executor:
-                futures = [executor.submit(search, *s, show_animation=False) for s in searches]
+                futures = [executor.submit(search_unless_failed, *s) for s in searches]
                 try:
                     results = [f.result() for f in futures]
                 except BaseException:

@@ -21,6 +21,7 @@ from bird_tool_utils.people import *
 sys.path = [os.path.join(os.path.dirname(os.path.realpath(__file__)),'..')] + sys.path
 
 import singlem
+from singlem.hash_seed import ensure_fixed_hash_seed
 import singlem.pipe as pipe
 from singlem.main import add_common_pipe_arguments, add_less_common_pipe_arguments, validate_pipe_args, add_condense_arguments, generate_streaming_otu_table_from_args, get_min_orf_length, get_min_taxon_coverage, parse_genome_fasta_files
 from singlem.pipe import SearchPipe
@@ -33,6 +34,7 @@ from singlem.condense import DEFAULT_GENOME_MIN_TAXON_COVERAGE as CONDENSE_DEFAU
 from singlem.condense import DEFAULT_TRIM_PERCENT as CONDENSE_DEFAULT_TRIM_PERCENT
 
 def main():
+    ensure_fixed_hash_seed()
     bird_argparser = BirdArgparser(
         program='Lyrebird',
         authors=[

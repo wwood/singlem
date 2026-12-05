@@ -21,6 +21,7 @@ from bird_tool_utils.people import *
 sys.path = [os.path.join(os.path.dirname(os.path.realpath(__file__)),'..')] + sys.path
 
 import singlem
+from singlem.hash_seed import ensure_fixed_hash_seed
 import singlem.pipe as pipe
 from singlem.pipe import SearchPipe
 from singlem.condense import Condenser
@@ -407,6 +408,7 @@ def parse_genome_fasta_files(args):
     return args
 
 def main():
+    ensure_fixed_hash_seed()
     bird_argparser = BirdArgparser(
         program='SingleM',
         authors=[
