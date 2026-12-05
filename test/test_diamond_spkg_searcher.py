@@ -182,9 +182,11 @@ class DiamondSpkgSearcherTests(unittest.TestCase):
                 state['max'] = max(state['max'], state['running'])
                 state['started'].append(file)
             try:
-                time.sleep(0.2)
                 if file == fail_on:
+                    # Fail at once, while the other running search continues.
+                    time.sleep(0.05)
                     raise Exception("DIAMOND failed on {}".format(file))
+                time.sleep(0.2)
                 return (file, os.path.basename(prefilter_dir))
             finally:
                 with lock:
@@ -233,11 +235,9 @@ class DiamondSpkgSearcherTests(unittest.TestCase):
         files = ['a.fq', 'b.fq', 'c.fq', 'd.fq', 'e.fq', 'f.fq']
         with self.assertRaisesRegex(Exception, 'DIAMOND failed on a.fq'):
             self._run_fake_searches(8, files, None, fail_on='a.fq')
-        # a.fq and b.fq start together; at most one more starts in the slot a.fq
-        # frees before its failure is seen, and the rest never start.
-        started = self.fake_search_state['started']
-        self.assertEqual(['a.fq', 'b.fq'], started[:2])
-        self.assertLessEqual(len(started), 3)
+        # a.fq and b.fq start together. Once a.fq fails no other search starts,
+        # not even in the slot a.fq freed.
+        self.assertEqual(['a.fq', 'b.fq'], sorted(self.fake_search_state['started']))
 
 if __name__ == '__main__':
     unittest.main()
