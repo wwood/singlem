@@ -514,7 +514,7 @@ def main():
         help="Make a db from the gzip'd archive tables newline separated in this file")
     required_makedb_arguments.add_argument('--db', help="Name of database to create e.g. tundra.sdb", required=True)
     makedb_other_args = makedb_parser.add_argument_group('Other arguments')
-    makedb_other_args.add_argument('--threads', help='Use this many threads where possible [default 1]')
+    makedb_other_args.add_argument('--threads', type=int, help='Use this many threads where possible [default 1]')
     current_default = ['smafa-naive']
     makedb_other_args.add_argument('--sequence-database-methods',
         nargs='+',
@@ -548,7 +548,7 @@ def main():
     query_otu_args.add_argument('--max-search-nearest-neighbours', help="How many nearest neighbours to search before limiting results with --max-nearest-neighbours. [default: {}]".format(current_default), type=int, default=current_default)
     # query_otu_args.add_argument('--stream-output','--stream_output', help='Stream output. Results may not be sorted by divergence [default: do not]', action='store_true')
     current_default = 1
-    query_otu_args.add_argument('--threads', help='Use this many threads where possible [default %i]' % current_default, default=current_default)
+    query_otu_args.add_argument('--threads', type=int, help='Use this many threads where possible [default %i]' % current_default, default=current_default)
     query_otu_args.add_argument('--limit-per-sequence',type=int, help='How many entries (samples/genomes from DB with identical sequences) to report for each distinct, matched sequence (arbitrarily chosen) [default: No limit]')
     query_otu_args.add_argument('--preload-db', action='store_true', help='Cache all DB data in python-land instead of querying for it by SQL each time. This is faster particularly for querying many sequences, but uses more memory and has a larger start-up time for each marker gene.')
     query_other_args = query_parser.add_argument_group('Other database extraction methods')
