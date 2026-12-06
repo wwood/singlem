@@ -1,3 +1,4 @@
+import math
 import tempfile
 import subprocess
 from itertools import chain
@@ -7,6 +8,17 @@ from .otu_table import OtuTable
 
 
 class Clusterer:
+    @staticmethod
+    def identity_to_divergence(cluster_identity, sequence_length):
+        '''Convert an identity cutoff to a maximum number of mismatches.
+
+        Floors the mismatch count, after adding a small epsilon (in mismatches)
+        to absorb floating point error and rounded user input, e.g.
+        (1.0 - 58/60) * 60 == 1.9999999999999996, which int() would floor to 1,
+        and 0.9667 (the printed default) which gives 1.998.
+        '''
+        return int(math.floor((1.0-cluster_identity) * sequence_length + 0.005))
+
     def each_cluster(self, otu_table_collection, cluster_identity):
         '''Cluster the OTUs in the table collection by sequence identity, using
         preferring sequences with high abundances over those with low
@@ -48,7 +60,7 @@ class Clusterer:
             for i, u in enumerate(otus):
                 if divergence is None:
                     sequence_length = len(u.sequence)
-                    divergence = int((1.0-cluster_identity) * sequence_length)
+                    divergence = Clusterer.identity_to_divergence(cluster_identity, sequence_length)
                 elif len(u.sequence) != sequence_length:
                     raise Exception(
                         "Currently, for clustering, OTU tables must only "
