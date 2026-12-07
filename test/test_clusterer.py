@@ -36,6 +36,16 @@ from singlem.clusterer import Clusterer, SampleWiseClusteredOtu
 from singlem.otu_table_collection import OtuTableCollection
 
 class Tests(unittest.TestCase):
+    def test_identity_to_divergence_floating_point(self):
+        self.assertEqual(2, Clusterer.identity_to_divergence((60-2)/60, 60))
+        self.assertEqual(2, Clusterer.identity_to_divergence(0.96667, 60))
+        self.assertEqual(2, Clusterer.identity_to_divergence(0.9667, 60))
+        self.assertEqual(1, Clusterer.identity_to_divergence(0.975, 60))
+        self.assertEqual(1, Clusterer.identity_to_divergence(0.97, 60))
+        self.assertEqual(1, Clusterer.identity_to_divergence(0.98, 60))
+        self.assertEqual(0, Clusterer.identity_to_divergence(1.0, 60))
+        self.assertEqual(3, Clusterer.identity_to_divergence(0.95, 60))
+
     def test_cluster_two(self):
         e = [['gene','sample','sequence','num_hits','coverage','taxonomy'],
             ['4.11.ribosomal_protein_L10','minimal','TTACGTTCACAATTACGTGAAGCTGGTGTTGAGTATAAAGTATACAAAAACACTATGGTA','2','4.88','Root; d__Bacteria; p__Firmicutes; c__Bacilli; o__Bacillales; f__Staphylococcaceae; g__Staphylococcus'],
