@@ -12,6 +12,8 @@
 
 ### Changed
 
+* Default metapackage updated to S7.5.1-R232, which bundles a weebill database for joint SingleM + weebill profiling (metapackage format v7).
+* Lyrebird database updated to v0.4.0, which bundles a weebill database for profiling known phage. Its markers and taxonomy are unchanged from v0.3.1.
 * `pipe`: Speed up the steps after the DIAMOND prefilter, which each did work in proportion to the number of packages times the number of prefilter hits. The prefilter hits are now split by package once, rather than every package's read extraction re-reading all of them, and each sample's full read sequences are read once rather than once per package. On a 4M read pair metagenome with the Lyrebird metapackage, read extraction went from 2m47s to 42s and the step after taxonomic assignment from 2m57s to 6s. Output is unchanged.
 * `pipe`: With more than one thread, run the DIAMOND prefilter on two read files (e.g. the forward and reverse reads, or two samples) at a time, since a single DIAMOND process leaves many of its threads idle against the small prefilter database. On two single-ended 4M read samples with the Lyrebird metapackage, this took the prefilter from 4m51s to 3m04s.
 * `pipe`: Remove `--weebill-injection`; the joint SingleM + weebill deconvolution is now the only way weebill is integrated. `pipe` now raises an error if a taxonomic profile is requested and the metapackage bundles no weebill database, unless `--no-weebill` is given.

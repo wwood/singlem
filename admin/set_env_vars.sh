@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 
-SINGLEM_METAPACKAGE_PATH_RELATIVE="db/S7.5.0.GTDB_r232.metapackage_20260805.smpkg.zb"
-LYREBIRD_METAPACKAGE_PATH_RELATIVE="db/lyrebird_v0.3.1_phrog_v4.1_metapackage_20250720.smpkg.zb"
+SINGLEM_METAPACKAGE_PATH_RELATIVE="db/S7.5.1.GTDB_r232.metapackage_20260805.smpkg.zb"
+LYREBIRD_METAPACKAGE_PATH_RELATIVE="db/lyrebird_v0.4.0_phrog4.1_weebill_20261130.smpkg.zb"
 GTDBTK_DATA_PATH_RELATIVE="db/release232"
 
 # For each of the above variables, check if the file exists in the relative path

@@ -36,7 +36,8 @@ tqdm = "*"
 pyarrow = "*"
 biopython = "*"
 extern = "*"
-zenodo_backpack = ">=0.4.0"
+zenodo_backpack = ">=0.5.0"
+zstandard = "*"  # zenodo_backpack needs it to unpack .tar.zst metapackages on python <3.14
 graftm = "*"
 numpy = "*"
 scipy = "*"  # Used by condense --joint NNLS deconvolution

@@ -16,7 +16,7 @@ from .metapackage_read_name_store import MetapackageReadNameStore
 
 # These constants should be updated in tandem
 # When updating, also update the name in the set_env_vars.sh script in admin/
-DATA_DEFAULT_VERSION = '7.5.0'
+DATA_DEFAULT_VERSION = '7.5.1'
 CURRENT_GTDB_DATABASE_VERSION = 'R232'
 
 GTDB_DATABASE_NAME = 'Genome Taxonomy Database (GTDB)'
@@ -25,7 +25,7 @@ DATA_DOI = '10.5281/zenodo.5739611' # This is the series DOI, not the individual
 
 CUSTOM_TAXONOMY_DATABASE_NAME = 'custom_taxonomy_database'
 
-LYREBIRD_DATA_DEFAULT_VERSION = '0.3.1'
+LYREBIRD_DATA_DEFAULT_VERSION = '0.4.0'
 LYREBIRD_DATA_ENVIRONMENT_VARIABLE = 'LYREBIRD_METAPACKAGE_PATH'
 LYREBIRD_DATA_DOI = '10.5281/zenodo.14768887'
 

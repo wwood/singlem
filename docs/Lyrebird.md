@@ -30,8 +30,14 @@ Lyrebird database version, given the rapid changes in available phage genomes,
 marker gene databases and taxonomy. This means that the `renew` subcommand
 cannot be used to update the taxonomy of an archive OTU table generated with a previous version of the Lyrebird database.
 
+## v0.4.0
+v0.4.0 is the default Lyrebird DB from the first SingleM/Lyrebird release after v0.21.x.
+* Its marker genes, prefilter and taxonomy are the same as v0.3.1.
+* It bundles a weebill database of the phage genomes, which `lyrebird pipe` uses by default to profile known phage (see `--no-weebill`).
+* It uses metapackage format v7, so it requires a SingleM/Lyrebird version that reads that format.
+
 ## v0.3.1
-In SingleM/Lyrebird v0.20.0, the default Lyrebird DB is v0.3.1.
+In SingleM/Lyrebird v0.20.0, the default Lyrebird DB was v0.3.1.
 * It improves on v0.3.0 by better removal of off-target sequences i.e. microbial homologues of the marker genes that were previously interpreted as being phage.
 * It uses 762 marker genes, derived from PHROG v4.1 applied to phage genomes included in [ICTV Master Species List (MSL)](https://ictv.global/msl) 38 or [IMG-VR](https://doi.org/10.1093/nar/gkac1037) v4.1.
 * It was built from 69,281 95% ANI-dereplicated phage genomes with CheckV completeness >80%.
