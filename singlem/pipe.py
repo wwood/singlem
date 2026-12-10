@@ -1061,19 +1061,7 @@ class SearchPipe:
                 return new_infos
 
         if analysing_pairs:
-            forward_names = set([u.name for u in maybe_paired_readset[0].unknown_sequences])
-            # Remove sequences from the second set when they occur in the first set
-            indices_to_remove = []
-            for i, u in enumerate(maybe_paired_readset[1].unknown_sequences):
-                if u.name in forward_names:
-                    logging.debug("Removing sequence '{}' from the set of aligned reverse reads".format(
-                        u.name))
-                    indices_to_remove.append(i)
-            for i in reversed(indices_to_remove):
-                del maybe_paired_readset[1].unknown_sequences[i]
-            logging.debug(
-                "Removed {} sequences from reverse read set as the forward read was also detected".format(
-                    len(indices_to_remove)))
+            self._remove_reverse_reads_detected_in_forward(maybe_paired_readset)
 
         new_infos = process_readset(
             maybe_paired_readset,
@@ -1937,6 +1925,31 @@ class SearchPipe:
             zip(names, unaligned_sequences, aligned_lengths, unaligned_sequence_variants),
             key=lambda read: read[0])
         return tuple([read[i] for read in reads] for i in range(4))
+
+    @staticmethod
+    def _remove_reverse_reads_detected_in_forward(maybe_paired_readset):
+        '''Remove, in-place, reverse reads whose forward mate was also detected
+        for this marker, so that each pair is counted once.
+
+        Reads found by the DIAMOND prefilter are named
+        '<read name>••<prefilter hit ID before any "~">'. When reference
+        sequences are not named '<marker>~<id>', the two mates of a pair can
+        carry different suffixes, so mates are matched on the read name before
+        '••'.'''
+        forward_names = set(
+            u.name.split('••')[0] for u in maybe_paired_readset[0].unknown_sequences)
+        kept = []
+        for u in maybe_paired_readset[1].unknown_sequences:
+            if u.name.split('••')[0] in forward_names:
+                logging.debug("Removing sequence '{}' from the set of aligned reverse reads".format(
+                    u.name))
+            else:
+                kept.append(u)
+        num_removed = len(maybe_paired_readset[1].unknown_sequences) - len(kept)
+        maybe_paired_readset[1].unknown_sequences = kept
+        logging.debug(
+            "Removed {} sequences from reverse read set as the forward read was also detected".format(
+                num_removed))
 
     def _remove_single_sequence_duplicates(self, readset):
         '''In extremely rare circumstances, a single read can have >1 OTU
