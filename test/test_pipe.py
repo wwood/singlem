@@ -33,6 +33,7 @@ import sys
 import json
 import re
 from io import StringIO
+from types import SimpleNamespace
 
 path_to_script = 'singlem'
 path_to_data = os.path.join(os.path.dirname(os.path.realpath(__file__)),'data')
@@ -1862,6 +1863,44 @@ TTCAGCTGCACGACGTACCATAGTGTTTTTGTATACTTTATACTCAACACCAGCTTCACGTAATTGTGAACGTAAGTCAG
                 self.assertEqualOtuTable(
                     list([line.split("\t") for line in expected]),
                     extern.run(cmd).replace(os.path.basename(n.name).replace('.fa',''),''))
+
+    @staticmethod
+    def _mate_readset(names):
+        return SimpleNamespace(unknown_sequences=[SimpleNamespace(name=n) for n in names])
+
+    @staticmethod
+    def _mate_readset_names(readset):
+        return [u.name for u in readset.unknown_sequences]
+
+    def test_mate_removal_same_prefilter_suffix_counted_once(self):
+        pair = [self._mate_readset(['r1••rplB']), self._mate_readset(['r1••rplB'])]
+        SearchPipe._remove_reverse_reads_detected_in_forward(pair)
+        self.assertEqual(['r1••rplB'], self._mate_readset_names(pair[0]))
+        self.assertEqual([], self._mate_readset_names(pair[1]))
+
+    def test_mate_removal_different_prefilter_suffix_counted_once(self):
+        # Reference sequences without a '<marker>~' prefix give each mate the
+        # ID of its own best prefilter hit.
+        pair = [self._mate_readset(['r1••GB_GCA_000001.1']), self._mate_readset(['r1••GB_GCA_000002.1'])]
+        SearchPipe._remove_reverse_reads_detected_in_forward(pair)
+        self.assertEqual(['r1••GB_GCA_000001.1'], self._mate_readset_names(pair[0]))
+        self.assertEqual([], self._mate_readset_names(pair[1]))
+
+    def test_mate_removal_without_prefilter_suffix_counted_once(self):
+        pair = [self._mate_readset(['r1']), self._mate_readset(['r1'])]
+        SearchPipe._remove_reverse_reads_detected_in_forward(pair)
+        self.assertEqual([], self._mate_readset_names(pair[1]))
+
+    def test_mate_removal_reverse_only_reads_kept(self):
+        pair = [self._mate_readset(['r1••a']), self._mate_readset(['r1••b', 'r2••a', 'r3'])]
+        SearchPipe._remove_reverse_reads_detected_in_forward(pair)
+        self.assertEqual(['r1••a'], self._mate_readset_names(pair[0]))
+        self.assertEqual(['r2••a', 'r3'], self._mate_readset_names(pair[1]))
+
+    def test_mate_removal_read_name_prefix_is_not_a_match(self):
+        pair = [self._mate_readset(['r1••a']), self._mate_readset(['r10••a'])]
+        SearchPipe._remove_reverse_reads_detected_in_forward(pair)
+        self.assertEqual(['r10••a'], self._mate_readset_names(pair[1]))
 
 
 if __name__ == "__main__":
