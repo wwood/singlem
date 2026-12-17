@@ -30,6 +30,7 @@
 
 ### Fixed
 
+* `data` (and `lyrebird data`): Download the metapackage version this release was built for, rather than the newest one on Zenodo. Previously, once a newer metapackage was uploaded to Zenodo ahead of a SingleM release, `singlem data` in the installed release downloaded a metapackage it could not use. Thanks @anw54 for reporting #337.
 * `pipe`: Fix the `nucleotides_aligned` of an archive OTU table being ordered independently of `read_names` and `read_unaligned_sequences`, which were sorted by read name while it was not. The two orders only differ when the reads of one OTU do not all have the same aligned length, which takes an insert column inside the window's span that is a gap in some of them, so this was rarely visible - but `renew` reads the three as parallel.
 * `condense`/`pipe`: A sample in which weebill detects species but which has no marker OTUs is now profiled from its weebill coverage, rather than left out of the taxonomic profile.
 * `condense`: Fix a bug where, in a multi-sample run, a weebill profile with hits for exactly one named sample had those hits reused for every other sample instead of being skipped for them.

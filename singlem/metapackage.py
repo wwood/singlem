@@ -273,12 +273,11 @@ class Metapackage:
             output_directory,
             data_doi,
             progress_bar=True,
-            # Unfortunately, we are stuck with zenodo_backpackge 0.2.0 because
-            # the newer version cannot be deployed on conda-forge, due to this
-            # open ticket. 
-            # https://github.com/conda-forge/zenodo_backpack-feedstock/pull/1
-            #
-            # version=DATA_DEFAULT_VERSION 
+            # Download the specific version this code expects, not the
+            # newest version on Zenodo, which may be ahead of (and
+            # incompatible with) the installed code. See
+            # https://github.com/wwood/singlem/issues/337
+            version=data_version,
             )
         logging.info("Finished downloading data")
 
