@@ -458,8 +458,8 @@ class Tests(unittest.TestCase):
                 Condenser().condense(
                     input_streaming_otu_table=collection, output_otu_table=profile, krona=None,
                     metapackage=metapackage,
-                    weebill_profile=os.path.join(path_to_data, 'small_weebill_profile.tsv'),
-                    **(DEFAULT_JOINT_CONDENSE_ARGUMENTS if joint else {}))
+                    weebill_profile=os.path.join(path_to_data, 'small_weebill_profile_true_cov.tsv'),
+                    **(DEFAULT_JOINT_CONDENSE_ARGUMENTS if joint else {'joint': False}))
                 with open(profile) as f:
                     rows = [line.rstrip('\n').split('\t') for line in f][1:]
                 self.assertIn(
@@ -474,6 +474,68 @@ class Tests(unittest.TestCase):
             os.path.join(path_to_data, 'small_weebill_profile_true_cov.tsv')))
         self.assertFalse(WeebillProfile.is_unknown_corrected(
             os.path.join(path_to_data, 'small_weebill_profile.tsv')))
+
+    def test_condense_rejects_eff_cov_before_opening_outputs(self):
+        from unittest.mock import Mock
+        from singlem.otu_table_collection import StreamingOtuTableCollection
+
+        with tempfile.TemporaryDirectory() as td:
+            profile = os.path.join(td, 'profile.tsv')
+            for options in ({}, {'joint': False}, {'alpha': 1.0}, {'fit_alpha': True},
+                            {'viral_mode': True, 'weebill_residual': True}):
+                with self.subTest(options=options):
+                    with self.assertRaisesRegex(ValueError, 'True_cov.*--allow-eff-cov'):
+                        Condenser().condense(
+                            metapackage=Mock(version=7), output_otu_table=profile, krona=None,
+                            input_streaming_otu_table=StreamingOtuTableCollection(),
+                            weebill_profile=os.path.join(path_to_data, 'small_weebill_profile.tsv'),
+                            **options)
+                    self.assertFalse(os.path.exists(profile))
+
+    def test_condense_weebill_defaults_match_pipe(self):
+        import argparse
+        from unittest.mock import MagicMock, patch
+        from singlem.condense import DEFAULT_JOINT_CONDENSE_ARGUMENTS
+        from singlem.condense_joint import JointDeconvolver
+        from singlem.main import add_condense_arguments
+        from singlem.otu_table_collection import StreamingOtuTableCollection
+
+        parser = argparse.ArgumentParser()
+        add_condense_arguments(parser)
+        metapackage = MagicMock(singlem_packages=[])
+
+        # A weebill-only sample exercises the normal profile reader and
+        # dispatch without needing a metapackage on disk.
+        def solver_arguments(filename, *flags):
+            args = parser.parse_args(flags)
+            with patch.object(JointDeconvolver, 'solve', wraps=JointDeconvolver().solve) as solve:
+                list(Condenser()._condense_to_otu_table(
+                    metapackage, input_streaming_otu_table=StreamingOtuTableCollection(),
+                    weebill_profile=os.path.join(path_to_data, filename),
+                    allow_eff_cov=args.allow_eff_cov,
+                    joint=args.joint, alpha=args.alpha, fit_alpha=args.fit_alpha,
+                    joint_pin_weebill_species=args.joint_pin_weebill_species,
+                    joint_novel_budget=args.joint_novel_budget))
+                solve.assert_called_once()
+                return solve.call_args[1]
+
+        for filename, overrides in [('small_weebill_profile.tsv', ['--allow-eff-cov']),
+                                    ('small_weebill_profile_true_cov.tsv', [])]:
+            for flags in ([], ['--joint']):
+                with self.subTest(filename=filename, flags=flags):
+                    settings = solver_arguments(filename, *overrides, *flags)
+                    self.assertEqual(DEFAULT_JOINT_CONDENSE_ARGUMENTS['alpha'], settings['alpha'])
+                    self.assertEqual(DEFAULT_JOINT_CONDENSE_ARGUMENTS['joint_pin_weebill_species'],
+                                     settings['pin_weebill_species'])
+                    self.assertEqual(DEFAULT_JOINT_CONDENSE_ARGUMENTS['joint_novel_budget'],
+                                     settings['domain_coverage_estimates'] is not None)
+
+        settings = solver_arguments('small_weebill_profile.tsv', '--allow-eff-cov', '--fit-alpha',
+                                    '--no-joint-pin-weebill-species', '--no-joint-novel-budget')
+        self.assertIsNone(settings['alpha'])
+        self.assertFalse(settings['pin_weebill_species'])
+        self.assertIsNone(settings['domain_coverage_estimates'])
+        self.assertEqual(2.0, solver_arguments('small_weebill_profile_true_cov.tsv', '--alpha', '2')['alpha'])
 
     # ---- Joint NNLS deconvolution (--joint) ----
 
@@ -953,8 +1015,8 @@ class Tests(unittest.TestCase):
                 self.skipTest("Regime 3 input not present ({}); run test/data/condense/regime3/Snakefile first".format(required))
 
         with tempfile.NamedTemporaryFile(suffix='.profile.tsv', mode='w') as profile:
-            extern.run("{} condense --input-archive-otu-table {} --metapackage {} "
-                "--weebill-profile {} -p {}".format(
+            extern.run("{} condense --no-joint --input-archive-otu-table {} --metapackage {} "
+                "--weebill-profile {} --allow-eff-cov -p {}".format(
                     path_to_script, archive, self.REGIME3_METAPACKAGE, weebill, profile.name))
             with open(profile.name) as f:
                 output = f.read()
@@ -976,7 +1038,7 @@ class Tests(unittest.TestCase):
 
         with tempfile.NamedTemporaryFile(suffix='.profile.tsv', mode='w') as profile:
             extern.run("{} condense --joint --input-archive-otu-table {} --metapackage {} "
-                "--weebill-profile {} -p {}".format(
+                "--weebill-profile {} --allow-eff-cov -p {}".format(
                     path_to_script, archive, self.REGIME3_METAPACKAGE, weebill, profile.name))
             with open(profile.name) as f:
                 output = f.read()

@@ -95,7 +95,7 @@ def main():
     from singlem.condense_viral_residual import DEFAULT_RESIDUAL_CEILING
     weebill_condense_arguments = condense_parser.add_argument_group("Weebill (k-mer) integration")
     weebill_condense_arguments.add_argument('--weebill-profile', metavar='filename',
-        help="weebill profile TSV of the same sample(s) against a database of the metapackage's phage genomes, with taxonomy and True_cov (weebill -u, recommended) or Eff_cov columns. Without --weebill-residual, phage weebill detected but the markers missed are added to the profile.")
+        help="weebill profile TSV of the same sample(s) against a database of the metapackage's phage genomes, with taxonomy and True_cov (weebill -u). Without --weebill-residual, phage weebill detected but the markers missed are added to the profile.")
     weebill_condense_arguments.add_argument('--weebill-residual', action='store_true',
         help="profile known phage from weebill and novel phage from the markers: each weebill species is reported at its own coverage, marker coverage that weebill species explain is removed, and only the remainder is condensed as novel phage (at genus level or above). Requires --weebill-profile [default: off]")
     weebill_condense_arguments.add_argument('--weebill-residual-ceiling', type=float, default=DEFAULT_RESIDUAL_CEILING,
@@ -218,6 +218,7 @@ def main():
             min_taxon_coverage = args.min_taxon_coverage,
             output_after_em_otu_table = args.output_after_em_otu_table,
             weebill_profile = args.weebill_profile,
+            allow_eff_cov = args.allow_eff_cov,
             weebill_residual = args.weebill_residual,
             weebill_residual_ceiling = args.weebill_residual_ceiling,
             alpha = args.alpha)

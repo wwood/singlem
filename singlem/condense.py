@@ -15,7 +15,7 @@ DEFAULT_TRIM_PERCENT = 10
 DEFAULT_MIN_TAXON_COVERAGE = 0.35
 DEFAULT_GENOME_MIN_TAXON_COVERAGE = 0.1
 
-# How pipe and renew condense once weebill has profiled the reads. The
+# Shared by pipe, renew and standalone condense with a weebill profile. The
 # three settings are one method, not three independent knobs: weebill is run with
 # -u so its coverages are already on SingleM's scale (alpha 1), which is what makes
 # it safe to pin every species it reports at its own coverage, and the novel budget
@@ -98,14 +98,25 @@ class Condenser:
         # apply_expectation_maximisation = kwargs.pop('apply_expectation_maximisation')
         output_after_em_otu_table = kwargs.pop('output_after_em_otu_table', False)
         weebill_profile = kwargs.pop('weebill_profile', None)
+        allow_eff_cov = kwargs.pop('allow_eff_cov', False)
         alpha = kwargs.pop('alpha', None)
-        joint = kwargs.pop('joint', False)
+        fit_alpha = kwargs.pop('fit_alpha', False)
+        joint = kwargs.pop('joint', None)
+        # With a profile, standalone condense should reproduce pipe. An
+        # explicit request for the intermediate EM table needs the EM path.
+        if joint is None:
+            joint = (weebill_profile is not None and not viral_mode and not output_after_em_otu_table
+                     and DEFAULT_JOINT_CONDENSE_ARGUMENTS['joint'])
         joint_l1_penalty = kwargs.pop('joint_l1_penalty', 1.0)
         joint_absence_weight = kwargs.pop('joint_absence_weight', 100.0)
         joint_min_markers = kwargs.pop('joint_min_markers', 3)
         joint_adaptive_weebill_weight = kwargs.pop('joint_adaptive_weebill_weight', False)
-        joint_pin_weebill_species = kwargs.pop('joint_pin_weebill_species', False)
-        joint_novel_budget = kwargs.pop('joint_novel_budget', False)
+        joint_pin_weebill_species = kwargs.pop('joint_pin_weebill_species', None)
+        joint_novel_budget = kwargs.pop('joint_novel_budget', None)
+        if joint_pin_weebill_species is None:
+            joint_pin_weebill_species = DEFAULT_JOINT_CONDENSE_ARGUMENTS['joint_pin_weebill_species']
+        if joint_novel_budget is None:
+            joint_novel_budget = DEFAULT_JOINT_CONDENSE_ARGUMENTS['joint_novel_budget']
         weebill_residual = kwargs.pop('weebill_residual', False)
         weebill_residual_ceiling = kwargs.pop('weebill_residual_ceiling', None)
         if len(kwargs) > 0:
@@ -114,6 +125,8 @@ class Condenser:
 
         if joint and weebill_profile is None:
             raise Exception("condense --joint requires a weebill profile (--weebill-profile)")
+        if fit_alpha and alpha is not None:
+            raise ValueError("--fit-alpha and --alpha cannot be used together")
         if weebill_residual:
             if weebill_profile is None:
                 raise Exception("--weebill-residual requires a weebill profile (--weebill-profile)")
@@ -126,6 +139,12 @@ class Condenser:
         # joint marker allocation when --joint is set.
         weebill_sample_to_hits = {}
         if weebill_profile is not None:
+            unknown_corrected = WeebillProfile.is_unknown_corrected(weebill_profile)
+            if not unknown_corrected and not allow_eff_cov:
+                raise ValueError(
+                    "Weebill profile {} is missing the required True_cov column. "
+                    "Run weebill with -u (--estimate-unknown) or pass --allow-eff-cov "
+                    "to use uncorrected Eff_cov.".format(weebill_profile))
             weebill_sample_to_hits = WeebillProfile.read_tsv(weebill_profile)
             logging.info("Read weebill coverage for {} sample(s) from {}".format(
                 len(weebill_sample_to_hits), weebill_profile))
@@ -137,7 +156,12 @@ class Condenser:
             # is biased low at low coverage -- on a 0.2x community it lands near 0.13
             # and inflates every weebill-supported species by the reciprocal. An
             # explicit --alpha still wins.
-            if alpha is None and WeebillProfile.is_unknown_corrected(weebill_profile):
+            if alpha is None and not fit_alpha and joint:
+                alpha = DEFAULT_JOINT_CONDENSE_ARGUMENTS['alpha']
+                if not unknown_corrected:
+                    logging.warning("Joint condense defaults to alpha=%s as in pipe. For Eff_cov, "
+                                    "use --fit-alpha to estimate the scale or pass --alpha.", alpha)
+            elif alpha is None and not fit_alpha and unknown_corrected:
                 alpha = 1.0
                 logging.info(
                     "Weebill profile reports unknown-corrected coverage (weebill -u), so "
@@ -178,6 +202,11 @@ class Condenser:
                 joint_adaptive_weebill_weight, joint_pin_weebill_species, joint_novel_budget,
                 weebill_residual, weebill_residual_ceiling)
 
+        # Validate the profile before condense() opens either output, while
+        # still streaming the marker tables one sample at a time.
+        return self._condense_samples(input_otu_table, weebill_sample_to_hits, condense_sample)
+
+    def _condense_samples(self, input_otu_table, weebill_sample_to_hits, condense_sample):
         condensed_samples = set()
         for sample, sample_otus in input_otu_table.each_sample_otus(generate_archive_otu_table=True):
             logging.debug("Processing sample {} ..".format(sample))

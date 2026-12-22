@@ -294,25 +294,42 @@ def add_condense_arguments(parser, weebill=True):
         help='Set taxons with less coverage to coverage=0. [default: {}]'.format(current_default), default=current_default, type=float)
     current_default = CONDENSE_DEFAULT_TRIM_PERCENT
     optional_condense_arguments.add_argument('--trim-percent', type=float, default=current_default, help="percentage of markers to be trimmed for each taxonomy [default: {}]".format(current_default))
+    optional_condense_arguments.add_argument('--allow-eff-cov', action='store_true',
+        help="allow an uncorrected Eff_cov column when --weebill-profile lacks True_cov. Prefer a profile generated with weebill -u.")
     if weebill:
         optional_condense_arguments.add_argument('--weebill-profile', metavar='filename',
-            help="pre-annotated weebill profile TSV (GTDB taxonomy + Eff_cov or True_cov columns). Species weebill detected but SingleM missed are injected into the profile. Running weebill with -u (--estimate-unknown), which reports True_cov, is recommended: its coverages are then already in SingleM's units and no alpha calibration is needed.")
-        optional_condense_arguments.add_argument('--alpha', type=float,
-            help="scale factor for weebill coverage. Defaults to 1 for True_cov (weebill -u). Joint mode divides by alpha and estimates it from coverage ratios for Eff_cov. Standard injection multiplies by alpha and uses regression for Eff_cov, falling back to 1 with fewer than 3 shared species at >= 10x SingleM coverage.")
-        optional_condense_arguments.add_argument('--joint', action='store_true',
-            help="jointly fit SingleM and weebill, allocating each taxon's coverage across compatible rows once per marker. Requires --weebill-profile. To match pipe with weebill -u, also set --joint-pin-weebill-species and --joint-novel-budget.")
+            help="annotated weebill profile TSV with GTDB taxonomy and True_cov (weebill -u). Enables joint profiling with the same defaults as pipe.")
+        scale = optional_condense_arguments.add_mutually_exclusive_group()
+        scale.add_argument('--alpha', type=float,
+            help="scale factor for weebill coverage. Joint mode divides by alpha [default: 1, as in pipe with weebill -u]. Standard injection multiplies by alpha [default: 1 for True_cov, fitted for Eff_cov].")
+        scale.add_argument('--fit-alpha', action='store_true',
+            help="estimate the scale from each sample. For uncorrected profiles, also pass --allow-eff-cov.")
+
+        # Leave omitted switches unset so Condenser can apply pipe's defaults
+        # only where appropriate (in particular, only with a weebill profile).
+        def joint_switch(option, enable_help, disable_help):
+            group = optional_condense_arguments.add_mutually_exclusive_group()
+            group.add_argument('--' + option, action='store_true', default=None, help=enable_help)
+            group.add_argument('--no-' + option, dest=option.replace('-', '_'), action='store_false',
+                               default=None, help=disable_help)
+
+        joint_switch('joint',
+            "jointly fit SingleM and weebill, allocating coverage once per marker [default with --weebill-profile].",
+            "use standard EM condense and inject any weebill-only species.")
         optional_condense_arguments.add_argument('--joint-l1-penalty', type=float, default=1.0,
             help="[--joint] L1 sparsity penalty (controls pruning of low-coverage taxa) [default: 1.0]")
         optional_condense_arguments.add_argument('--joint-absence-weight', type=float, default=100.0,
             help="[--joint] weight suppressing species in the DB that weebill did not report [default: 100.0]")
         optional_condense_arguments.add_argument('--joint-min-markers', type=int, default=3,
             help="[--joint] minimum number of uniquely-assigned markers required for a taxon that weebill did not detect; taxa below this are set to zero coverage [default: 3]")
-        optional_condense_arguments.add_argument('--joint-pin-weebill-species', action='store_true',
-            help="[--joint] take species-level assignments from weebill alone: each weebill-detected species is fixed at its own coverage and every other database species is fixed to zero, leaving SingleM's markers to determine only the novel (higher-rank) coverage. Requires a well-calibrated alpha, so use a weebill -u profile or pass --alpha [default: off]")
-        optional_condense_arguments.add_argument('--joint-novel-budget', action='store_true',
-            help="[--joint] cap each domain's total novel coverage at what its markers imply is present but weebill did not account for, estimated as the trimmed mean of per-marker coverage over the domain's full marker complement. Suppresses novel lineages fabricated in communities that are already fully explained by weebill's species [default: off]")
+        joint_switch('joint-pin-weebill-species',
+            "[--joint] fix species to their scaled weebill coverages and unreported species to zero [default: on].",
+            "[--joint] fit species coverages using both marker and weebill evidence.")
+        joint_switch('joint-novel-budget',
+            "[--joint] cap novel coverage by the domain marker estimate less weebill species coverage [default: on].",
+            "[--joint] omit the domain-wide novel coverage ceiling.")
         optional_condense_arguments.add_argument('--joint-adaptive-weebill-weight', action='store_true',
-            help="[--joint] scale each species' deference to weebill by how well its own SingleM markers corroborate weebill's coverage: species whose markers agree with weebill are trusted more (better on known species), while those that disagree keep the base weight (protecting novel strains) [default: off]")
+            help="[--no-joint-pin-weebill-species] scale each species' deference to weebill by how well its own SingleM markers corroborate weebill's coverage: species whose markers agree with weebill are trusted more (better on known species), while those that disagree keep the base weight (protecting novel strains) [default: off]")
 
 def generate_streaming_otu_table_from_args(args,
     input_prefix=False, query_prefix=False, archive_only=False, min_archive_otu_table_version=None):
@@ -1467,7 +1484,9 @@ def main():
             min_taxon_coverage = args.min_taxon_coverage,
             output_after_em_otu_table = args.output_after_em_otu_table,
             weebill_profile = args.weebill_profile,
+            allow_eff_cov = args.allow_eff_cov,
             alpha = args.alpha,
+            fit_alpha = args.fit_alpha,
             joint = args.joint,
             joint_l1_penalty = args.joint_l1_penalty,
             joint_absence_weight = args.joint_absence_weight,

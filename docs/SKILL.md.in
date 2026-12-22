@@ -513,7 +513,7 @@ Useful `query` options: `--max-nearest-neighbours` [20], `--limit-per-sequence` 
 
 Options: `--min-taxon-coverage`, `--trim-percent` (percentage of markers trimmed when taking the trimmed mean of marker coverages [10]), `--taxonomic-profile-krona` and `--output-after-em-otu-table` (the OTU table after expectation maximisation has distributed ambiguous OTUs between taxa).
 
-Standalone `condense` is marker-only unless given a weebill profile: `--weebill-profile weebill.tsv --joint` produces a joint profile from a separately run weebill profile (GTDB-annotated, ideally run with `weebill -u`). Expert tuning options for the joint deconvolution are `--joint-l1-penalty`, `--joint-absence-weight`, `--joint-min-markers`, `--joint-pin-weebill-species`, `--joint-novel-budget`, `--joint-adaptive-weebill-weight` and `--alpha`; see `singlem condense --full-help`.
+Standalone `condense` uses markers alone unless you supply `--weebill-profile weebill.tsv`. Supply a GTDB-annotated profile with `True_cov` from `weebill -u` to reproduce the `pipe` defaults. Joint mode pins species to weebill coverage, caps novel coverage by domain and uses `--alpha 1`. An uncorrected `Eff_cov` profile requires `--allow-eff-cov`. Also use `--fit-alpha` or supply a calibrated `--alpha` to adjust the scale. Use `--no-joint-pin-weebill-species` to fit species coverages freely, `--no-joint-novel-budget` to remove the cap, or `--no-joint` for standard EM with weebill-only species injection. Requesting `--output-after-em-otu-table` selects EM by default. See `singlem condense --full-help` for tuning options.
 
 ### Create or inspect a metapackage (`singlem metapackage`)
 Assemble individual SingleM packages (`.spkg`) into a metapackage, or inspect an existing one with `--describe`.
@@ -602,7 +602,7 @@ lyrebird condense \
   --input-archive-otu-table sample.archive.otu_table.json.gz \
   -p sample.phage_profile.tsv
 
-# Phage profile from a separately run weebill profile: known phage from weebill, novel phage from the markers
+# Phage profile from a separate weebill -u run (True_cov required unless --allow-eff-cov is set)
 lyrebird condense \
   --input-archive-otu-table sample.archive.otu_table.json.gz \
   --weebill-profile weebill_profile.tsv --weebill-residual \
