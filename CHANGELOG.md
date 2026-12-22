@@ -1,4 +1,12 @@
-## Unreleased
+## v2.0.0
+
+SingleM v2 integrates weebill k-mer profiling of known genomes with marker-based profiling of novel lineages. Upgrading users should note these breaking changes, detailed below:
+
+* `pipe` on reads now runs weebill (`weebill >=0.4.0` must be installed) and needs a metapackage that bundles a weebill database, such as the new default S7.5.1-R232 (metapackage format v7). Pass `--no-weebill` to profile with the markers alone.
+* Frameshift repair is on by default (`--no-repair-frameshifts` to disable).
+* Archive OTU tables are written at version 6. Code that parses their JSON directly needs updating.
+* The ANNOY, SCANN and nmslib sequence search methods are removed.
+* New dependencies: weebill >=0.4.0, duckdb, scipy, zstandard and zenodo_backpack >=0.5.0. DIAMOND >=2.2.3 is now required.
 
 ### Added
 
@@ -8,6 +16,7 @@
 * Archive OTU tables version 6 also add a `read_unaligned_sequence_variants` field. `read_unaligned_sequences` now holds each read as modified by frameshift repair, and this field records the modifications as VCF-style `[POS, REF, ALT]` variants, so that the read as sequenced can be recreated. Extended (`--output-extras`) OTU tables gain the same column, written as `POS:REF>ALT`. With `--context-window`, the shortening of the read to the region around the hit is not recorded as a variant. Version 5 archive OTU tables, written only by development versions, are not read.
 * `summarise`: Add `--resolve-ambiguous-windows` (and `--max-frameshift-repair-divergence`), which resolves those bases while archive OTU tables are combined, where every chunk is present. Use it when combining the chunks of a dataset processed with `pipe --read-chunk-size`. A window resolved to one already present takes that window's taxonomic assignment, as it would have had the whole dataset been processed at once.
 * Add `prefilter-pad` mode (expert), which creates a prefilter FASTA with each on-target sequence padded to a fixed length with the window in a consistent position.
+* `supplement`: When the input metapackage bundles a weebill database, add the new genomes to it (using `weebill db-add`, which needs weebill >=0.4.0), so that they appear in the joint profile. Only genomes that contribute a marker sequence are added. `--no-weebill` drops the database instead, and `--weebill-db-base`/`--weebill-c` add one to a metapackage that has none.
 * `summarise`: Add `--output-cami-iii-gtdb-profile`, which converts a taxonomic profile into the [CAMI III GTDB taxonomic profiling format](https://cami-challenge.org/file-formats/#taxonomic-profiling), for benchmarking against other profilers with e.g. OPAL. Requires `--input-taxonomic-profiles`.
 
 ### Changed
@@ -22,20 +31,32 @@
 * `pipe`: `--read-chunk-number` is incompatible with running weebill, which would profile the whole of the reads rather than the chunk. Pass `--no-weebill`.
 * `summarise`: `--collapse-to-sample-name` and `--collapse-paired-with-unpaired-archive-otu-table` now combine archive OTU tables of different versions, rather than rejecting them. The output takes the newest version's fields, and OTUs from an older archive have no value for the fields that version lacked. Previously an archive made before this release could not be combined with one made after it.
 * `pipe`: Frameshift repair, which uses the frameshifts DIAMOND reports during the prefilter to restore the reading frame of each read before it is aligned to the HMM, so reads carrying single base indels still yield a window, is now on by default. Substantially improves window recovery on Nanopore data, where indels rather than substitutions are the dominant error. Where a repaired deletion leaves a base of unknown identity, it is taken from the most abundant window within `--max-frameshift-repair-divergence` mismatches, and only for windows where repair actually inserted that base, not a pre-existing ambiguous base in the raw read. Disable with `--no-repair-frameshifts`. 
-* `supplement`: Raise an error rather than silently carrying forward a stale weebill database when supplementing a metapackage that bundles one, since weebill has no way to add genomes to an existing database and the new genomes would be invisible to the joint profile.
 * `pipe`: Deduplicate identical read windows before sending them to the DIAMOND blastx fallback, cutting DIAMOND calls in proportion to sample redundancy, and fix a resulting bug where pplacer-assigned reads were caught up in the deduplication.
 * deps: Require DIAMOND >=2.2.3 (fixes issues with earlier versions).
+* deps: Add weebill >=0.4.0 (k-mer profiling), duckdb (the v7 metapackage read name store), scipy (`--joint` deconvolution) and zstandard, and require zenodo_backpack >=0.5.0 (to download `.tar.zst` metapackages).
+* deps: Work with polars 2.0, which removed `DataFrame.pivot(columns=)` and `GroupBy.count()` used by `summarise`, `condense` and `supplement`.
+* `singlem` and `lyrebird` now restart themselves with `PYTHONHASHSEED=0` when it is not already set, so that output does not vary between runs of the same input. A seed set by the user is kept.
+* weebill genomes are matched to metapackage taxonomy by genome key, i.e. the versioned GCA_/GCF_ accession if there is one, else the FASTA file name with its extension(s) removed. Genomes added with `supplement`, and compressed Lyrebird genomes, are now matched. Coverage of several genomes of one species is summed rather than only the last being kept, and weebill genomes that cannot be matched are now warned about. v7 metapackages store a `genome_taxonomy` table so this lookup is fast; `extras/add_genome_taxonomy_table.py` adds it to an existing metapackage.
 * `update_metapackage`: Migrate the Snakefile fully to pixi environments, removing the old per-rule conda envs.
 * `update_metapackage`: Always build the weebill database from `gtdb_genome_reps`, and source weebill from bioconda rather than requiring it on the `PATH` by hand.
 
+### Removed
+
+* `pipe`: Remove the `annoy`, `scann`, `annoy_then_diamond`, `scann_then_diamond` and `scann_naive_then_diamond` assignment methods.
+* `makedb`/`query`: Remove the `annoy`, `scann`, `scann-naive` and `nmslib` sequence database methods, and `makedb --num-annoy-nucleotide-trees`/`--num-annoy-protein-trees`. `smafa-naive` remains the default.
+
 ### Fixed
 
+* `condense --joint` (and so `pipe` on reads with a weebill database): A taxon not supported by weebill whose coverage fell below `--min-taxon-coverage` was set to zero, and its reads were lost from the profile unless another taxon could take them, underestimating total coverage on shallow samples. Its coverage now moves up to its nearest ancestor that is above the threshold, as in the standard condense.
+* `condense` (when not `--joint`, e.g. `pipe --no-weebill`, genome input, `renew` without a weebill sketch, and `lyrebird`): Fix the `--min-taxon-coverage` test counting a taxon's deeper descendants more than once, so that taxa above genus whose total coverage was below the threshold were kept rather than having their coverage moved up to their ancestor.
+* `pipe`: Fix both reads of a pair being counted when each was detected for the same marker, which happened when the reference sequences of the prefilter database were not named `<marker>~<id>` (e.g. some custom packages), since the two mates then carried different suffixes. Thanks @SNH-star (#336).
+* `summarise --cluster`: Fix the default clustering divergence being 1 mismatch rather than the intended 2. The default `--cluster-id` (58/60, i.e. 96.67%) was converted to a number of mismatches with floating point error ((1 - 58/60) * 60 = 1.9999...) and then rounded down to 1. It is now 2, matching species-level divergence elsewhere in SingleM, so `summarise --cluster` output with default settings will have fewer, larger clusters than before. Thanks @AroneyS (#335).
 * `data` (and `lyrebird data`): Download the metapackage version this release was built for, rather than the newest one on Zenodo. Previously, once a newer metapackage was uploaded to Zenodo ahead of a SingleM release, `singlem data` in the installed release downloaded a metapackage it could not use. Thanks @anw54 for reporting #337.
 * `pipe`: Fix the `nucleotides_aligned` of an archive OTU table being ordered independently of `read_names` and `read_unaligned_sequences`, which were sorted by read name while it was not. The two orders only differ when the reads of one OTU do not all have the same aligned length, which takes an insert column inside the window's span that is a gap in some of them, so this was rarely visible - but `renew` reads the three as parallel.
 * `condense`/`pipe`: A sample in which weebill detects species but which has no marker OTUs is now profiled from its weebill coverage, rather than left out of the taxonomic profile.
 * `condense`: Fix a bug where, in a multi-sample run, a weebill profile with hits for exactly one named sample had those hits reused for every other sample instead of being skipped for them.
 * `condense`: Normalize weebill's `Sample_file` column against SingleM sample IDs before matching, fixing a bug where multi-sample weebill profiles silently fell back to marker-only profiles for every sample.
-* `condense`: Fix `condense.py` assuming a bacteria/archaea metapackage, so it now works with eukaryote and other non-standard (e.g. plastid marker) SingleM packages.
+* `condense`: Fix `condense.py` assuming a bacteria/archaea metapackage, so it now works with eukaryote and other non-standard (e.g. plastid marker) SingleM packages. Thanks @Andyargueasae (#272).
 * `condense`: Fix a `ZeroDivisionError` when calculating the trimmed mean for a taxon whose domain has no genes listed.
 * `pipe`: Fix a deadlock where DIAMOND failure left background chunking/decompression processes blocked writing to a FIFO nobody was reading.
 * `pipe`: Use `awk` rather than `tail`/`head` for read chunking, avoiding a hang when the last chunk is shorter than the requested chunk size.
