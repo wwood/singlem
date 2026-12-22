@@ -123,7 +123,7 @@ class Condenser:
                 raise Exception("--weebill-residual and --joint cannot be used together")
 
         # Parse the weebill profile once. Used for Regime 3 injection, or for the
-        # joint NNLS deconvolution when --joint is set.
+        # joint marker allocation when --joint is set.
         weebill_sample_to_hits = {}
         if weebill_profile is not None:
             weebill_sample_to_hits = WeebillProfile.read_tsv(weebill_profile)
@@ -319,8 +319,9 @@ class Condenser:
                 metapackage, output_after_em_otu_table, weebill_hits if weebill_hits is not None else {},
                 alpha, weebill_residual_ceiling, avg_num_genes_per_species, taxon_marker_counts)
 
-        # Joint mode replaces the EM + trimmed-mean condense (steps 2-4) with a
-        # single NNLS deconvolution against the weebill profile.
+        # Joint mode replaces steps 2-4 with a constrained fit. Keep marker
+        # identities so each taxon's coverage can be split between compatible
+        # rows of the same marker, including when species are pinned.
         if joint and not viral_mode:
             from .condense_joint import JointDeconvolver
             logging.info("Converting DIAMOND IDs to taxons")

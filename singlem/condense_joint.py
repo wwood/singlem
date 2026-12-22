@@ -24,17 +24,10 @@ class JointDeconvolver:
     '''Joint SingleM + weebill taxonomic profiling by penalised, weighted,
     non-negative least-squares deconvolution.
 
-    Replaces condense's heuristic EM + trimmed-mean tree-condense with a single
-    optimisation per sample:
-
-        minimise_{a>=0}  || W^(1/2) (b - A a) ||_2^2  +  l1_penalty * sum(a)
-
-    where a is genome-equivalent coverage over an augmented GTDB tree (one column
-    per candidate species plus one "novel-at-clade" column per clade SingleM
-    signal only resolves to). The observation blocks are the SingleM marker
-    coverages (b = M a), the weebill effective coverages (b = alpha * a), and
-    high-weight zero rows for DB-candidate species weebill did not report. alpha is
-    fit by variable projection; SingleM rows are robustified by IRLS.'''
+    Each candidate has one global coverage. On each observed marker it
+    contributes that coverage once, split across compatible rows if needed.
+    The sparse quadratic program is rebuilt after taxonomy changes and
+    reweighted by IRLS within each fit.'''
 
     def solve(self, sample, sample_otus, weebill_hits, domain_marker_counts=None, alpha=None,
               l1_penalty=1.0, absence_weight=100.0, weebill_weight=150.0, min_markers=3,
@@ -45,12 +38,6 @@ class JointDeconvolver:
               pin_weebill_species=False, domain_coverage_estimates=None,
               novel_budget_weight=1000.0,
               trim_percent=DEFAULT_TRIM_PERCENT / 100.0):
-        try:
-            from scipy.optimize import minimize
-            from scipy.sparse import csr_matrix
-        except ImportError:
-            raise Exception("condense --joint requires scipy, which could not be imported")
-
         columns, singlem_rows, observed_markers, unique_markers, unique_marker_coverage, \
             rollup_per_marker = self._build_columns_and_singlem_rows(sample_otus, weebill_hits, min_markers)
         if len(columns) == 0:
@@ -84,23 +71,9 @@ class JointDeconvolver:
                 expected = domain_marker_counts.get(domain, observed_marker_count[idx])
                 padding_weight[idx] = max(0.0, float(expected) - observed_marker_count[idx])
 
-            # SingleM design matrix M (coefficients all 1) and target b_M.
-            row_idx, col_idx = [], []
-            b_singlem = np.empty(len(singlem_rows), dtype=float)
-            for r, (cols, coverage, _) in enumerate(singlem_rows):
-                b_singlem[r] = coverage
-                for c in cols:
-                    row_idx.append(r)
-                    col_idx.append(c)
             num_singlem = len(singlem_rows)
-            if num_singlem > 0:
-                M = csr_matrix((np.ones(len(row_idx)), (row_idx, col_idx)),
-                               shape=(num_singlem, num_columns))
-                Mt = M.transpose().tocsr()
-            else:
-                M = Mt = None
 
-            # Weebill presence rows (coefficient alpha) and absence rows (zero target).
+            # Weebill observations and absence penalties (zero target).
             weebill_col, weebill_eff, absence_col = [], [], []
             for idx, column in enumerate(columns):
                 if column.kind != 'species':
@@ -164,6 +137,8 @@ class JointDeconvolver:
             else:
                 current_alpha = float(alpha)
                 fit_alpha = False
+            if not np.isfinite(current_alpha) or current_alpha <= 0:
+                raise ValueError("Joint deconvolution requires a positive finite alpha")
 
             # Deferring to weebill is a ceiling, not just a quadratic pull. The weebill rows are
             # a squared penalty on an absolute residual, so a species can be dragged far
@@ -258,8 +233,6 @@ class JointDeconvolver:
             # unsequenced and it is charged for every one of them.
             pinned_columns = set()
             if pin_weebill_species and len(weebill_col) > 0:
-                if current_alpha <= 0:
-                    raise Exception("Cannot pin weebill species with alpha={}".format(current_alpha))
                 fit_alpha = False  # degenerate: the fit sits at e/alpha for any alpha
                 pinned_values = weebill_eff / current_alpha
                 for i, c in enumerate(weebill_col):
@@ -307,112 +280,58 @@ class JointDeconvolver:
                         "{:.2f}x) over {} novel columns".format(
                             domain, budget, float(estimate), weebill_by_domain.get(domain, 0.0), len(cols)))
 
-            a = np.zeros(num_columns)
-            for c in pinned_columns:
-                a[c] = bounds[c][0]
-            singlem_weights = np.ones(num_singlem)
+            # Eliminate fixed columns, retaining pins exactly even below the output
+            # threshold. If everything is fixed, no fit or move-up is needed.
+            a = np.array([lower for lower, _ in bounds])
+            free = [j for j, (_, upper) in enumerate(bounds) if upper is None]
+            if not free:
+                break
 
-            def optimise(current_a, current_alpha, singlem_weights):
-                """Optimise once for the currently permitted candidate columns."""
-                a = current_a
-                def objective(x):
-                    f = 0.0
-                    g = np.zeros(num_columns)
-                    if num_singlem > 0:
-                        residual = b_singlem - M.dot(x)
-                        weighted_residual = singlem_weights * residual
-                        f += float(np.dot(weighted_residual, residual))
-                        g += -2.0 * Mt.dot(weighted_residual)
-                    if len(weebill_col) > 0 and current_alpha > 0:
-                        # The residual is taken in SingleM's units, (e/alpha - a), not
-                        # weebill's, (e - alpha*a). The two differ by a factor of alpha^2 in the
-                        # objective, which is to say weebill_weight -- how far the model is
-                        # willing to be moved off its markers by weebill -- would otherwise be
-                        # scaled by the very calibration constant it is meant to be
-                        # independent of. That coupling is what makes a mis-estimated alpha
-                        # so much worse than a wrong scale: it also quietly changes how much
-                        # weebill is trusted, and in the direction that hurts, since alpha is
-                        # underestimated precisely at the low coverages where SingleM's
-                        # markers are least informative and weebill should be deferred to most.
-                        # In these units weebill's leverage against the marker block is
-                        # weebill_weight versus the domain's marker count, whatever alpha is.
-                        a_weebill = x[weebill_col]
-                        residual_weebill = weebill_eff / current_alpha - a_weebill
-                        f += float(np.dot(weebill_w, residual_weebill * residual_weebill))
-                        np.add.at(g, weebill_col, -2.0 * weebill_w * residual_weebill)
-                    if len(absence_col) > 0:
-                        a_absent = x[absence_col]
-                        f += absence_weight * float(np.dot(a_absent, a_absent))
-                        np.add.at(g, absence_col, 2.0 * absence_weight * a_absent)
-                    # Marker-count normalisation (zero-padding of unobserved markers).
-                    f += float(np.dot(padding_weight, x * x))
-                    g += 2.0 * padding_weight * x
-                    # Marker coherence: a taxon's coverage may not exceed what its own
-                    # markers agree on. Coverage is near-uniform across a genome's
-                    # single-copy markers, so a column whose markers mostly read 3x is a
-                    # 3x organism even if two of them read 1100x -- those two are being
-                    # fed by something else that shares the window. Least squares is a
-                    # mean, so without this the two spikes carry the column away, and the
-                    # row weighting cannot see it: judged against the whole sample, 1100x
-                    # is merely abundant, and it is only against the column's *own* other
-                    # markers that it is absurd. One-sided, because a column sitting below
-                    # its markers' centre is the weebill and absence terms doing their job.
-                    excess = np.maximum(x - centres, 0.0)
-                    f += coherence_weight * float(np.dot(excess, excess))
-                    g += 2.0 * coherence_weight * excess
-                    # Novel budget: one-sided, on the domain's novel total rather than on any
-                    # single column, because the budget is a statement about how much novelty
-                    # the domain can contain and not about which clade holds it.
-                    for cols, budget in novel_budget_groups:
-                        over = float(np.sum(x[cols])) - budget
-                        if over > 0.0:
-                            f += novel_budget_weight * over * over
-                            g[cols] += 2.0 * novel_budget_weight * over
-                    f += l1_penalty * float(np.sum(x))
-                    g += l1_penalty
-                    return f, g
+            # In SingleM units the weebill penalty is w * (a - e/alpha)^2.
+            # Only its linear coefficient changes with alpha. Scaling the
+            # quadratic coefficient too would change weebill's leverage.
+            quadratic = padding_weight.copy()
+            quadratic[absence_col] += absence_weight
+            quadratic[weebill_col] += weebill_w
+            linear = np.full(num_columns, float(l1_penalty))
+            linear[weebill_col] -= 2.0 * weebill_w * weebill_eff / current_alpha
+            problem = _MarkerAllocationQP(
+                singlem_rows, free, a, quadratic, linear, centres, coherence_weight,
+                novel_budget_groups, novel_budget_weight)
 
-                for outer in range(max_outer_iterations):
-                    result = minimize(objective, a, jac=True, method='L-BFGS-B', bounds=bounds)
-                    new_a = np.maximum(result.x, 0.0)
+            for outer in range(max_outer_iterations):
+                fitted, residuals = problem.solve()
+                delta = np.max(np.abs(fitted - a[free]))
+                a[free] = fitted
 
-                    # Alpha update: the median of the per-species coverage ratios, not a
-                    # least-squares projection. Least squares weights each species by its
-                    # coverage squared, so the single most abundant species sets alpha
-                    # almost alone -- and if that species is over-fit (ambiguous coverage
-                    # in a clade has to land somewhere), alpha falls to accommodate it,
-                    # which loosens the weebill constraint on every other species and lets
-                    # the over-fit grow. The median of ratios is scale-invariant and
-                    # cannot be moved by one species, so alpha stays a calibration
-                    # between weebill's and SingleM's coverage units rather than becoming a
-                    # free parameter that absorbs the model's mistakes.
-                    new_alpha = current_alpha
-                    if fit_alpha and len(weebill_col) > 0:
-                        a_weebill = new_a[weebill_col]
-                        usable = a_weebill > alpha_min_coverage
-                        if np.any(usable):
-                            new_alpha = float(np.median(weebill_eff[usable] / a_weebill[usable]))
-                        if not np.isfinite(new_alpha) or new_alpha <= 0:
-                            new_alpha = current_alpha
+                # A median ratio keeps the most abundant species from setting
+                # the scale alone when there were no unique markers to anchor it.
+                new_alpha = current_alpha
+                if fit_alpha:
+                    a_weebill = a[weebill_col]
+                    usable = a_weebill > alpha_min_coverage
+                    if np.any(usable):
+                        new_alpha = float(np.median(weebill_eff[usable] / a_weebill[usable]))
+                    if not np.isfinite(new_alpha) or new_alpha <= 0:
+                        new_alpha = current_alpha
+                converged = delta < tolerance and abs(new_alpha - current_alpha) < tolerance
+                current_alpha = new_alpha
+                if converged:
+                    logging.debug("Joint deconvolution converged after %d iterations", outer + 1)
+                    break
+                if outer + 1 < max_outer_iterations:
+                    if fit_alpha:
+                        linear[weebill_col] = l1_penalty - 2.0 * weebill_w * weebill_eff / current_alpha
+                    weights = self._bisquare_weights(
+                        residuals, problem.observed, coverage_floor=robust_coverage_floor,
+                        min_weight=robust_min_weight) if num_singlem else None
+                    problem.update(linear[free], weights)
+            else:
+                logging.debug("Joint deconvolution reached the IRLS limit of %d iterations",
+                              max_outer_iterations)
 
-                    # IRLS reweighting of SingleM rows (bisquare on relative residuals).
-                    if num_singlem > 0:
-                        singlem_weights = self._bisquare_weights(
-                            b_singlem - M.dot(new_a), b_singlem,
-                            coverage_floor=robust_coverage_floor, min_weight=robust_min_weight)
-
-                    converged = (np.max(np.abs(new_a - a)) < tolerance and abs(new_alpha - current_alpha) < tolerance)
-                    a, current_alpha = new_a, new_alpha
-                    if converged:
-                        logging.debug("Joint deconvolution converged after {} iterations".format(outer + 1))
-                        break
-                return a, current_alpha, singlem_weights
-
-            # Solve, then move the coverage of each SingleM-only column that falls below
-            # min_singlem_coverage up the tree, as the standard condense does, and solve
-            # again. Weebill-supported species are exempt: genome-wide evidence can support
-            # them below SingleM's general taxon coverage threshold.
-            a, current_alpha, singlem_weights = optimise(a, current_alpha, singlem_weights)
+            # Refit after moving sub-threshold SingleM-only columns. Each
+            # remapping can change which rows must share a column's coverage.
             low_columns = []
             if min_singlem_coverage is not None and min_singlem_coverage > 0:
                 low_columns = [j for j in range(num_columns)
@@ -1224,3 +1143,115 @@ class _Column:
         self.kind = kind          # 'species' or 'novel'
         self.taxonomy = taxonomy  # original taxonomy string (for tree building)
         self.key = key            # canonical species/clade key
+
+
+class _MarkerAllocationQP:
+    '''One sparse quadratic program for a fixed set of marker rows and bounds.
+
+    Variables, in order, are free global coverages, per-row allocations for
+    repeated marker-column pairs, excesses above soft ceilings, and signed
+    marker residuals. Explicit residual variables keep the quadratic cost
+    diagonal even for rows with thousands of candidate species.
+    '''
+
+    def __init__(self, rows, free, fixed, quadratic, linear, centres, coherence_weight,
+                 novel_budget_groups, novel_budget_weight):
+        import osqp
+        from scipy import sparse
+
+        self.n_free = len(free)
+        self.observed = np.array([coverage for _, coverage, _ in rows], dtype=float)
+        target = self.observed.copy()
+        index = {c: j for j, c in enumerate(free)}
+        costs = list(quadratic[free])
+        row_indices, col_indices, coefficients = [], [], []
+        lower, upper = [], []
+
+        def variable(cost):
+            costs.append(cost)
+            return len(costs) - 1
+
+        def constrain(terms, lo, hi):
+            for j, coefficient in terms:
+                row_indices.append(len(lower))
+                col_indices.append(j)
+                coefficients.append(coefficient)
+            lower.append(lo)
+            upper.append(hi)
+
+        # A marker can have several distinct rows containing the same
+        # candidate, e.g. {G} and {G, S1} after an orphan settles on G.
+        # Keep their evidence separate and spend G only once on this marker.
+        uses = {}
+        for r, (cols, _, marker) in enumerate(rows):
+            for c in cols:
+                if c in index or fixed[c] > 0:
+                    uses.setdefault((marker, c), []).append(r)
+
+        predictions = [[] for _ in rows]
+        for (_, c), eligible in uses.items():
+            if len(eligible) == 1:
+                r = eligible[0]
+                if c in index:
+                    predictions[r].append((index[c], 1.0))
+                else:
+                    target[r] -= fixed[c]
+                continue
+
+            # sum(x_r) = a_c for a free column, or the exact pinned value.
+            allocations = []
+            for r in eligible:
+                term = (variable(0.0), 1.0)
+                predictions[r].append(term)
+                allocations.append(term)
+            if c in index:
+                allocations.append((index[c], -1.0))
+                constrain(allocations, 0.0, 0.0)
+            else:
+                constrain(allocations, fixed[c], fixed[c])
+
+        logging.debug("Joint fit has %d free columns and %d allocation variables",
+                      self.n_free, len(costs) - self.n_free)
+
+        # For each soft ceiling, minimise weight * excess^2 subject to
+        # excess >= coverage - ceiling and excess >= 0. All these terms,
+        # including the domain budgets, apply to global abundances only.
+        for c, j in index.items():
+            if np.isfinite(centres[c]):
+                constrain([(j, 1.0), (variable(coherence_weight), -1.0)], -np.inf, centres[c])
+        for cols, budget in novel_budget_groups:
+            terms = [(index[c], 1.0) for c in cols if c in index]
+            terms.append((variable(novel_budget_weight), -1.0))
+            constrain(terms, -np.inf, budget)
+
+        for j in range(len(costs)):
+            constrain([(j, 1.0)], 0.0, np.inf)
+        self.residual_start = len(costs)
+        for r, terms in enumerate(predictions):
+            terms.append((variable(1.0), 1.0))
+            constrain(terms, target[r], target[r])
+
+        constraints = sparse.csc_matrix(
+            (coefficients, (row_indices, col_indices)), shape=(len(lower), len(costs)))
+        # OSQP minimises 1/2 x' P x + q' x. All residuals start at unit
+        # weight and occupy the last entries of the sparse diagonal.
+        self.diagonal = sparse.diags(2.0 * np.asarray(costs), format='csc')
+        self.linear = np.zeros(len(costs))
+        self.linear[:self.n_free] = linear[free]
+        self.model = osqp.OSQP()
+        self.model.setup(P=self.diagonal, q=self.linear, A=constraints,
+                         l=np.asarray(lower), u=np.asarray(upper),
+                         eps_abs=2e-6, eps_rel=1e-7, max_iter=20000, verbose=False)
+
+    def update(self, linear, weights):
+        '''Reuse the constraints and warm-start the next IRLS fit.'''
+        self.linear[:self.n_free] = linear
+        if weights is not None:
+            self.diagonal.data[-len(weights):] = 2.0 * weights
+        self.model.update(q=self.linear, Px=self.diagonal.data)
+
+    def solve(self):
+        result = self.model.solve(raise_error=False)
+        if result.info.status != 'solved':
+            raise RuntimeError("Joint marker allocation failed: {}".format(result.info.status))
+        return np.maximum(result.x[:self.n_free], 0.0), result.x[self.residual_start:]

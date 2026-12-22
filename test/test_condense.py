@@ -723,6 +723,88 @@ class Tests(unittest.TestCase):
                  QUERY_BASED_ASSIGNMENT_METHOD])
         return otus
 
+    def _joint_pinned_s1_profile(self, rows, domain_coverage):
+        """Fit the toy community with S1 pinned at 5x and no L1 shrinkage."""
+        from singlem.condense_joint import JointDeconvolver
+        hits = {_canonical_species_key(self.JOINT_SP1): WeebillHit(self.JOINT_SP1, 5.0)}
+        return JointDeconvolver().solve(
+            'sample1', self._joint_otus_by_marker(rows), hits, alpha=1.0,
+            pin_weebill_species=True, l1_penalty=0.0,
+            domain_marker_counts={'Bacteria': len({marker for marker, _, _ in rows})},
+            domain_coverage_estimates={'Bacteria': domain_coverage})
+
+    def test_joint_pinned_species_and_novel_genus_in_one_row(self):
+        # Control for the split observations below. All 15x resolves to G.
+        rows = [(marker, 15.0, [self.JOINT_GENUS]) for marker in ['m1', 'm2', 'm3']]
+        profile = self._joint_pinned_s1_profile(rows, 15.0)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_settling_orphan_preserves_novel_coverage(self):
+        # S2 is unreported, so its 10x settles on G. The other 5x can all
+        # come from S1. Rows {G} and {G, S1} share one 10x supply of G.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 10.0, [self.JOINT_SP2]))
+            rows.append((marker, 5.0, [self.JOINT_GENUS]))
+        profile = self._joint_pinned_s1_profile(rows, 15.0)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S2'))
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_pinned_species_spent_once_per_marker(self):
+        # The first three markers resolve F, G and S1 separately. On the
+        # others S1 is a candidate in both rows, but its 5x belongs in G.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 10.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 5.0, [self.JOINT_GENUS]))
+            rows.append((marker, 5.0, [self.JOINT_SP1]))
+        for marker in ['m4', 'm5', 'm6']:
+            rows.append((marker, 10.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 10.0, [self.JOINT_GENUS]))
+        profile = self._joint_pinned_s1_profile(rows, 20.0)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 'g__G'), places=3)
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'f__F'), places=3)
+
+    def test_joint_unpinned_species_can_split_across_rows(self):
+        from singlem.condense_joint import JointDeconvolver
+        # F and G have independent 10x and 5x anchors. On the other markers
+        # a fit needs 2x of S1 in F and 3x in G, with one global 5x species.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 10.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 5.0, [self.JOINT_GENUS]))
+            rows.append((marker, 5.0, [self.JOINT_SP1]))
+        for marker in ['m4', 'm5', 'm6']:
+            rows.append((marker, 12.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 8.0, [self.JOINT_GENUS]))
+        hits = {_canonical_species_key(self.JOINT_SP1): WeebillHit(self.JOINT_SP1, 2.5)}
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), hits,
+                               l1_penalty=0.0, adaptive_weebill_weight=True)
+        self.assertAlmostEqual(0.5, deconv.fitted_alpha, places=3)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 'g__G'), places=3)
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'f__F'), places=3)
+
+    def test_joint_novel_family_split_across_clade_rows(self):
+        from singlem.condense_joint import JointDeconvolver
+        # The mixed-depth hit is grouped under G but also admits F. Its 9x
+        # consists of 5x G and the remaining 4x of F on this marker.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 10.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 5.0, [self.JOINT_GENUS]))
+        for marker in ['m4', 'm5', 'm6']:
+            rows.append((marker, 6.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 9.0, [self.JOINT_FAMILY, self.JOINT_GENUS]))
+        profile = JointDeconvolver().solve(
+            'sample1', self._joint_otus_by_marker(rows), {}, l1_penalty=0.0)
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'f__F'), places=3)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 'g__G'), places=3)
+
     def test_joint_moves_low_coverage_genus_up_to_family(self):
         from singlem.condense_joint import JointDeconvolver
         # On each of three markers the family is resolved at 2.0x and a genus within it

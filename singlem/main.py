@@ -298,9 +298,9 @@ def add_condense_arguments(parser, weebill=True):
         optional_condense_arguments.add_argument('--weebill-profile', metavar='filename',
             help="pre-annotated weebill profile TSV (GTDB taxonomy + Eff_cov or True_cov columns). Species weebill detected but SingleM missed are injected into the profile. Running weebill with -u (--estimate-unknown), which reports True_cov, is recommended: its coverages are then already in SingleM's units and no alpha calibration is needed.")
         optional_condense_arguments.add_argument('--alpha', type=float,
-            help="scale factor converting weebill effective coverage to SingleM coverage units when injecting weebill-only species. [default: 1 for a True_cov (weebill -u) profile, which needs no calibration; otherwise fit per sample by regression, or 1 when fewer than 3 species are detected by both tools at >= 10x SingleM coverage]")
+            help="scale factor for weebill coverage. Defaults to 1 for True_cov (weebill -u). Joint mode divides by alpha and estimates it from coverage ratios for Eff_cov. Standard injection multiplies by alpha and uses regression for Eff_cov, falling back to 1 with fewer than 3 shared species at >= 10x SingleM coverage.")
         optional_condense_arguments.add_argument('--joint', action='store_true',
-            help="jointly profile SingleM and weebill with an NNLS deconvolution instead of the default EM-based condense. Requires --weebill-profile.")
+            help="jointly fit SingleM and weebill, allocating each taxon's coverage across compatible rows once per marker. Requires --weebill-profile. To match pipe with weebill -u, also set --joint-pin-weebill-species and --joint-novel-budget.")
         optional_condense_arguments.add_argument('--joint-l1-penalty', type=float, default=1.0,
             help="[--joint] L1 sparsity penalty (controls pruning of low-coverage taxa) [default: 1.0]")
         optional_condense_arguments.add_argument('--joint-absence-weight', type=float, default=100.0,
