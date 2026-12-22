@@ -709,6 +709,76 @@ class Tests(unittest.TestCase):
         self.assertEqual(0.0, deconv.coverage_by_key[_canonical_species_key(self.JOINT_GENUS)])
         self.assertEqual(0.0, self._coverage_of(profile, 'g__G'))
 
+    JOINT_FAMILY = 'd__Bacteria;p__P;c__C;o__O;f__F'
+    JOINT_ORDER = 'd__Bacteria;p__P;c__C;o__O'
+
+    def _joint_otus_by_marker(self, rows):
+        '''rows: list of (marker, coverage, equal_best_list). Returns an ArchiveOtuTable.'''
+        otus = ArchiveOtuTable()
+        otus.fields = ArchiveOtuTable.FIELDS_VERSION4
+        otus.data = []
+        for i, (marker, coverage, equal_best) in enumerate(rows):
+            otus.data.append(
+                [marker, 'sample1', 'seq{}'.format(i), 1, coverage, '', '', '', '', '', equal_best,
+                 QUERY_BASED_ASSIGNMENT_METHOD])
+        return otus
+
+    def test_joint_moves_low_coverage_genus_up_to_family(self):
+        from singlem.condense_joint import JointDeconvolver
+        # On each of three markers the family is resolved at 2.0x and a genus within it
+        # at 0.2x, below the 0.35x cutoff. The genus' reads move up to the family rather
+        # than being lost from the profile.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 2.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 0.2, [self.JOINT_GENUS]))
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
+        self.assertAlmostEqual(2.2, deconv.coverage_by_key[_canonical_species_key(self.JOINT_FAMILY)], places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 'g__G'))
+        self.assertAlmostEqual(2.2, self._coverage_of(profile, 'f__F'), places=3)
+
+    def test_joint_moves_low_coverage_past_low_ancestor(self):
+        from singlem.condense_joint import JointDeconvolver
+        # Genus (0.2x) and family (0.1x) are both below the cutoff, so both move up to
+        # the order (2.0x), the nearest ancestor that is not.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 2.0, [self.JOINT_ORDER]))
+            rows.append((marker, 0.1, [self.JOINT_FAMILY]))
+            rows.append((marker, 0.2, [self.JOINT_GENUS]))
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
+        self.assertAlmostEqual(2.3, self._coverage_of(profile, 'o__O'), places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 'f__F'))
+        self.assertEqual(0.0, self._coverage_of(profile, 'g__G'))
+
+    def test_joint_moves_low_coverage_species_up_to_genus(self):
+        from singlem.condense_joint import JointDeconvolver
+        # S1 has its own window on each marker, but weebill does not report it, so the
+        # absence row holds it near zero. Its reads move up to the genus.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 1.0, [self.JOINT_GENUS]))
+            rows.append((marker, 0.3, [self.JOINT_SP1]))
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S1'))
+        self.assertAlmostEqual(1.3, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_low_coverage_domain_is_discarded(self):
+        from singlem.condense_joint import JointDeconvolver
+        # Nothing is above the cutoff, so the coverage moves up to the domain and, there
+        # being nothing below Root to take it, is discarded.
+        rows = [(marker, 0.2, [self.JOINT_GENUS]) for marker in ['m1', 'm2', 'm3']]
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
+        self.assertEqual(0.0, sum(node.coverage for node in profile.breadth_first_iter()))
+
     def test_joint_retains_low_coverage_weebill_species(self):
         from singlem.condense_joint import JointDeconvolver
         otus = self._joint_otus([])
