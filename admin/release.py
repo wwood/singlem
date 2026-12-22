@@ -1,7 +1,24 @@
 #!/usr/bin/env python3
 
-import extern
+import datetime
+import os
+import re
 import sys
+
+import extern
+
+
+def update_citation_cff(version, release_date, path):
+    '''Set the version and date-released fields of CITATION.cff in place,
+    leaving the rest of the file's formatting untouched.'''
+    with open(path) as f:
+        content = f.read()
+    for field, value in [('version', version), ('date-released', release_date)]:
+        content, count = re.subn(r'^{}:.*$'.format(field), '{}: {}'.format(field, value), content, flags=re.MULTILINE)
+        if count != 1:
+            raise Exception("Expected exactly one '{}:' line in {}, found {}".format(field, path, count))
+    with open(path, 'w') as f:
+        f.write(content)
 
 if __name__ == "__main__":
     if len(sys.argv) < 2:
@@ -37,11 +54,16 @@ if __name__ == "__main__":
     # pixi.lock before building the wheel.
     extern.run('git checkout -- admin/requirements.txt')
 
+    citation_path = os.path.join(os.path.dirname(__file__), '..', 'CITATION.cff')
+    release_date = datetime.date.today().isoformat()
+    print("Updating CITATION.cff to version {} released {}".format(version, release_date))
+    update_citation_cff(version, release_date, citation_path)
+
     print("building docs")
     extern.run("pixi run python3 admin/build_docs.py --version {}".format(version))
 
     print(
-        "Checking if repo is clean. If this fails it might be because the docs have changed from the previous command here? If so you need to remove the git tag with 'git tag -d v{}'".format(version)
+        "Checking if repo is clean. If this fails it is probably because the docs or CITATION.cff have changed from the previous commands. If so, commit them (e.g. git commit -am 'docs for {}') and run this script again".format(version)
     )
     extern.run('if [[ $(git diff --shortstat 2> /dev/null | tail -n1) != "" ]]; then exit 1; fi')
 
