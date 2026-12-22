@@ -722,8 +722,11 @@ class Condenser:
                 if node.coverage < 0:
                     node.coverage = 0
                 # Apply a general cutoff, which is somewhat arbitrary, but
-                # reduces noise. But don't lose that coverage.
-                elif node.get_full_coverage() < min_taxon_coverage:
+                # reduces noise. But don't lose that coverage. The test is on
+                # the node's total coverage: its own plus its children's,
+                # which are still filled (they are visited after this node),
+                # so their descendants are already counted in them.
+                elif node.coverage + children_coverage < min_taxon_coverage:
                     # While this node's coverage is set to zero, its parent
                     # should be increased because we don't want to lose coverage.
                     

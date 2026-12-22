@@ -53,6 +53,55 @@ class Tests(unittest.TestCase):
             species_to_coverage
         )
 
+    class _MinCoverageOtu:
+        '''Just enough of an OTU for _condense_domain_to_species.'''
+        def __init__(self, taxonomy, coverage):
+            self.marker = 'g1'
+            self.coverage = coverage
+            self.taxonomy = taxonomy
+
+        def taxonomy_array(self):
+            return ['Root'] + self.taxonomy.split('; ')
+
+    def _condense_single_marker(self, otus, min_taxon_coverage):
+        condenser = Condenser()
+        condenser._is_targeted_by_marker = lambda *args: True
+        profile = condenser._condense_domain_to_species(
+            'sample1', otus, {'g1': None}, {'Bacteria': ['g1']}, 0, min_taxon_coverage)
+        return {'; '.join(node.get_taxonomy()[1:]): round(node.coverage, 6)
+                for node in profile.tree if node.word != 'Root'}
+
+    def test_min_taxon_coverage_does_not_double_count_descendants(self):
+        # Filled coverages: order 1.3, family 0.3, genus 0.2, species 0.2. The
+        # family's total (0.3) is below the 0.35 cutoff, so all of its coverage
+        # moves up to the order. Counting the species once in the genus's filled
+        # coverage and again on its own would test the family as 0.5 and keep it.
+        order = 'd__Bacteria; p__P; c__C; o__O'
+        family = order + '; f__F'
+        species = family + '; g__G; s__G sp1'
+        coverages = self._condense_single_marker([
+            self._MinCoverageOtu(order, 1.0),
+            self._MinCoverageOtu(family, 0.1),
+            self._MinCoverageOtu(species, 0.2)], 0.35)
+        self.assertEqual(1.3, coverages[order])
+        self.assertEqual(0, coverages[family])
+        self.assertEqual(0, coverages[family + '; g__G'])
+        self.assertEqual(0, coverages[species])
+
+    def test_min_taxon_coverage_keeps_taxon_whose_total_passes(self):
+        # Family total is 0.4, above the cutoff: the family keeps its own 0.1 and
+        # receives the species' 0.3 (the genus has no coverage of its own).
+        order = 'd__Bacteria; p__P; c__C; o__O'
+        family = order + '; f__F'
+        species = family + '; g__G; s__G sp1'
+        coverages = self._condense_single_marker([
+            self._MinCoverageOtu(order, 1.0),
+            self._MinCoverageOtu(family, 0.1),
+            self._MinCoverageOtu(species, 0.3)], 0.35)
+        self.assertEqual(1.0, coverages[order])
+        self.assertEqual(0.4, coverages[family])
+        self.assertEqual(0, coverages[species])
+
     def test_apply_expectation_maximization_core_split1(self):
         otus = ArchiveOtuTable()
         otus.fields = ArchiveOtuTable.FIELDS_VERSION4
