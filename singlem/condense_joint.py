@@ -61,6 +61,13 @@ class JointDeconvolver:
         # moved up the tree (see below), since moving changes the columns and rows.
         moved_columns = set()
         while True:
+            # Rows whose every column is fixed to zero (by the identifiability floor,
+            # pinning, or an earlier move) cannot be explained by anything, so their
+            # coverage would be lost from the profile. Settle them up the tree first.
+            singlem_rows, rollup_per_marker = self._settle_orphan_rows(
+                sample, columns, singlem_rows, weebill_hits, moved_columns, observed_markers,
+                unique_markers, unique_marker_coverage, rollup_per_marker, min_markers,
+                pin_weebill_species)
             num_columns = len(columns)
             observed_marker_count = [len(observed_markers.get(i, ())) for i in range(num_columns)]
             unique_marker_count = [len(unique_markers.get(i, ())) for i in range(num_columns)]
@@ -844,6 +851,141 @@ class JointDeconvolver:
             if per_marker:
                 rollup_per_marker[placement] = list(per_marker.values())
         return rows, rollup_per_marker
+
+    def _settle_orphan_rows(self, sample, columns, singlem_rows, weebill_hits, moved_columns,
+                            observed_markers, unique_markers, unique_marker_coverage,
+                            rollup_per_marker, min_markers, pin_weebill_species):
+        '''Move each orphan row -- a SingleM row whose every column will be fixed to zero
+        -- up the tree onto a novel column that can take its coverage. Returns
+        (singlem_rows, rollup_per_marker); mutates columns and the marker dicts in place.
+
+        Columns are fixed to zero by the identifiability floor (a column not supported
+        by weebill with fewer than min_markers unique markers), by pinning (every
+        database species weebill did not report), and by an earlier move up the tree.
+        A row all of whose columns are fixed has nothing to explain it, so its reads
+        are lost from the profile altogether -- the reads of a rare species seen on one
+        or two markers, or of a species weebill misses, which are still evidence of
+        their genus, family and so on up to the domain. The standard condense keeps
+        them, since a taxon's reads count towards each of its ancestors' trimmed means.
+
+        Each orphan row is anchored at the deepest clade containing all its columns
+        (the parent genus, for a row of one species). Rows then settle bottom-up, as
+        in _rollup_novel_columns: at the first clade, anchor first, whose novel column
+        is already free, or whose rows gather min_markers distinct markers so that
+        it clears the floor. A clade whose novel column was moved for being below the
+        minimum taxon coverage is passed over. Rows still unsettled at the domain are
+        lost, as before.
+
+        A column that receives orphan rows aggregates several sources, so it is given
+        the coherence ceiling of a rolled-up placement. Orphan rows include the
+        enormous rows that misassigned reads produce on a few foreign markers, and the
+        ceiling's zero-padded trimmed mean keeps those from becoming novelty.'''
+        weebill_species = set(j for j, column in enumerate(columns)
+                              if column.kind == 'species' and column.key in weebill_hits)
+        pinning = pin_weebill_species and len(weebill_species) > 0
+        fixed = set(moved_columns)
+        for j, column in enumerate(columns):
+            if j in weebill_species:
+                continue
+            if min_markers > 0 and len(unique_markers.get(j, ())) < min_markers:
+                fixed.add(j)
+            elif pinning and column.kind == 'species':
+                fixed.add(j)
+
+        orphans = [r for r, (cols, _, _) in enumerate(singlem_rows) if all(c in fixed for c in cols)]
+        if len(orphans) == 0:
+            return singlem_rows, rollup_per_marker
+
+        def anchor_of(cols):
+            lineages = [columns[c].key.split(';') for c in cols]
+            shared = []
+            for ranks in zip(*lineages):
+                if len(set(ranks)) != 1:
+                    break
+                shared.append(ranks[0])
+            if len(shared) > 0 and shared[-1].startswith('s__'):
+                shared = shared[:-1]  # a species is not a clade; start at its genus
+            return ';'.join(shared) if len(shared) > 0 else None
+
+        rows_at = {}
+        lost_coverage = 0.0
+        for r in orphans:
+            anchor = anchor_of(singlem_rows[r][0])
+            if anchor is None:
+                lost_coverage += singlem_rows[r][1]  # spans domains: nowhere to settle
+                continue
+            rows_at.setdefault(anchor, []).append(r)
+
+        nodes = set()
+        for anchor in rows_at:
+            ranks = anchor.split(';')
+            for depth in range(1, len(ranks) + 1):
+                nodes.add(';'.join(ranks[:depth]))
+        novel_index = {column.key: i for i, column in enumerate(columns) if column.kind == 'novel'}
+
+        pending = {}  # node -> orphan row indices still rising
+        target_of_row = {}
+        for node in sorted(nodes, key=lambda n: (-len(n.split(';')), n)):
+            rows_here = list(rows_at.get(node, []))
+            for child in [n for n in pending if n.rsplit(';', 1)[0] == node and ';' in n]:
+                rows_here += pending.pop(child)
+            if len(rows_here) == 0:
+                continue
+            col = novel_index.get(node)
+            if col is not None and col in moved_columns:
+                pending[node] = rows_here
+                continue
+            if col is not None and col not in fixed:
+                settle = True
+            else:
+                markers = set(singlem_rows[r][2] for r in rows_here)
+                if col is not None:
+                    markers |= unique_markers.get(col, set())
+                settle = len(markers) >= min_markers
+            if not settle:
+                pending[node] = rows_here
+                continue
+            if col is None:
+                col = len(columns)
+                columns.append(_Column('novel', node, node))
+                novel_index[node] = col
+            for r in rows_here:
+                _, coverage, marker = singlem_rows[r]
+                target_of_row[r] = col
+                unique_markers.setdefault(col, set()).add(marker)
+                observed_markers.setdefault(col, set()).add(marker)
+                marker_coverage = unique_marker_coverage.setdefault(col, {})
+                marker_coverage[marker] = marker_coverage.get(marker, 0.0) + coverage
+        for rows in pending.values():
+            lost_coverage += sum(singlem_rows[r][1] for r in rows)
+        settled_coverage = sum(singlem_rows[r][1] for r in target_of_row)
+        logging.info("Sample {}: settled {} rows ({:.2f}x) whose columns are all fixed to zero onto "
+            "ancestor clades; {} rows ({:.2f}x) found no clade to settle on".format(
+                sample, len(target_of_row), settled_coverage,
+                len(orphans) - len(target_of_row), lost_coverage))
+
+        # Orphan rows that found no clade are dropped; nothing can explain them.
+        merged = {}
+        orphan_set = set(orphans)
+        for r, (cols, coverage, marker) in enumerate(singlem_rows):
+            if r in orphan_set:
+                if r not in target_of_row:
+                    continue
+                cols = [target_of_row[r]]
+            key = (marker, frozenset(cols))
+            merged[key] = merged.get(key, 0.0) + coverage
+        rows = [(sorted(cols), coverage, marker) for (marker, cols), coverage in merged.items()]
+
+        placements = set(rollup_per_marker) | set(target_of_row.values())
+        new_rollup_per_marker = {}
+        for placement in placements:
+            per_marker = {}
+            for cols, coverage, marker in rows:
+                if placement in cols:
+                    per_marker[marker] = per_marker.get(marker, 0.0) + coverage
+            if per_marker:
+                new_rollup_per_marker[placement] = list(per_marker.values())
+        return rows, new_rollup_per_marker
 
     def _move_low_columns_up(self, low_columns, moved_columns, columns, singlem_rows,
                              observed_markers, unique_markers, unique_marker_coverage,

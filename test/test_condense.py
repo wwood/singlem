@@ -779,6 +779,36 @@ class Tests(unittest.TestCase):
                                l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
         self.assertEqual(0.0, sum(node.coverage for node in profile.breadth_first_iter()))
 
+    def test_joint_settles_reads_of_species_below_marker_floor_on_genus(self):
+        from singlem.condense_joint import JointDeconvolver
+        # S2 is uniquely resolved on only two markers, below the floor of three, so it is
+        # fixed to zero. Its reads have no other column, so rather than being lost they
+        # settle on the genus, whose own reads clear the floor.
+        rows = [(marker, 1.0, [self.JOINT_GENUS]) for marker in ['m1', 'm2', 'm3']]
+        rows += [(marker, 0.6, [self.JOINT_SP2]) for marker in ['m1', 'm2']]
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=3, min_singlem_coverage=0.35)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S2'))
+        # Per marker the genus now reads 1.6, 1.6 and 1.0.
+        self.assertAlmostEqual(1.4, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_settles_reads_of_species_weebill_did_not_report(self):
+        from singlem.condense_joint import JointDeconvolver
+        # With pinning, S2 (not reported by weebill) is fixed to zero though its own
+        # markers see it at 0.5x. Its reads settle on a novel genus column, created for
+        # them, rather than being lost; S1 stays pinned at weebill's coverage.
+        rows = [(marker, 2.0, [self.JOINT_SP1]) for marker in ['m1', 'm2', 'm3']]
+        rows += [(marker, 0.5, [self.JOINT_SP2]) for marker in ['m1', 'm2', 'm3']]
+        weebill_hits = {_canonical_species_key(self.JOINT_SP1): WeebillHit(self.JOINT_SP1, 2.0)}
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), weebill_hits, alpha=1.0,
+                               l1_penalty=0.0, min_markers=3, min_singlem_coverage=0.35,
+                               pin_weebill_species=True)
+        self.assertAlmostEqual(2.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S2'))
+        self.assertAlmostEqual(0.5, self._coverage_of(profile, 'g__G'), places=3)
+
     def test_joint_retains_low_coverage_weebill_species(self):
         from singlem.condense_joint import JointDeconvolver
         otus = self._joint_otus([])
