@@ -22,12 +22,16 @@ class DiamondSpkgSearcher:
         self._num_threads = num_threads
         self._working_directory = working_directory
 
-    def run_diamond(self, hmms, forward_read_files, reverse_read_files, performance_parameters, diamond_db, min_orf_length, context_window, repair_frameshifts):
+    def run_diamond(self, hmms, forward_read_files, reverse_read_files, performance_parameters, diamond_db, min_orf_length, context_window, repair_frameshifts, frameshift=True):
         '''Run a single DIAMOND run for each of the forward_read_files against a 
         combined database of all sequences from the singlem package set given.
 
         diamond_db: None or str
             path to provide to DIAMOND for its DB (or None to create on the fly)
+        frameshift: boolean
+            run DIAMOND in frameshift mode (--frameshift 15), as is needed for
+            long reads from error-prone technologies. Required for
+            repair_frameshifts.
 
         Returns
         -------
@@ -63,7 +67,8 @@ class DiamondSpkgSearcher:
         def search(file, sample_name, prefilter_dir, show_animation):
             return self._prefilter_one(
                 dmnd, file, sample_name, prefilter_dir, performance_parameters,
-                min_orf_length, context_window, repair_frameshifts, show_animation=show_animation)
+                min_orf_length, context_window, repair_frameshifts, frameshift=frameshift,
+                show_animation=show_animation)
 
         if self._num_threads == 1 or len(searches) == 1:
             # With one thread, search one file at a time, so only one CPU is used.
@@ -116,7 +121,7 @@ class DiamondSpkgSearcher:
             sys.stderr.flush()
             time.sleep(0.1)
 
-    def _prefilter(self, diamond_database, read_files, is_reverse_reads, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts):
+    def _prefilter(self, diamond_database, read_files, is_reverse_reads, performance_parameters, sample_names, min_orf_length, context_window, repair_frameshifts, frameshift=True):
         '''Find all reads that match the DIAMOND database in the
         singlem_package database, searching each read file in turn.
         Parameters
@@ -137,7 +142,7 @@ class DiamondSpkgSearcher:
         prefilter_dir = self._make_prefilter_dir(is_reverse_reads)
         return [
             self._prefilter_one(diamond_database, file, sample_name, prefilter_dir, performance_parameters,
-                                min_orf_length, context_window, repair_frameshifts)
+                                min_orf_length, context_window, repair_frameshifts, frameshift=frameshift)
             for (file, sample_name) in zip(read_files, sample_names)]
 
     def _make_prefilter_dir(self, is_reverse_reads):
@@ -148,7 +153,7 @@ class DiamondSpkgSearcher:
         os.mkdir(prefilter_dir)
         return prefilter_dir
 
-    def _prefilter_one(self, diamond_database, file, sample_name, prefilter_dir, performance_parameters, min_orf_length, context_window, repair_frameshifts, show_animation=True):
+    def _prefilter_one(self, diamond_database, file, sample_name, prefilter_dir, performance_parameters, min_orf_length, context_window, repair_frameshifts, frameshift=True, show_animation=True):
         '''Search one read file, as described in _prefilter, writing into
         prefilter_dir. Returns a DiamondSearchResult.'''
         fasta_path = os.path.join(prefilter_dir, sample_name)
@@ -177,9 +182,16 @@ class DiamondSpkgSearcher:
             "--outfmt", *outfmt,
             "--max-target-seqs", "1",
             "--evalue", "0.01",
-            "--frameshift", "15",
-            "--range-culling",
-            "--range-cover", "1",
+            # Query masking roughly doubles the time DIAMOND takes on short
+            # reads but makes little difference to the hits: on 2M Illumina
+            # reads it took 9.8s rather than 4.6s, and without it every
+            # hit was still found, along with 2 more. Given before
+            # performance_parameters, so that can override it.
+            "--masking", "0",
+            # Range culling, which allows a long read to hit more than one
+            # marker, is only supported by DIAMOND in frameshift mode. Short
+            # reads rarely cover more than one marker anyway.
+            *(["--frameshift", "15", "--range-culling", "--range-cover", "1"] if frameshift else []),
             "--threads", str(self._num_threads),
             "--query", file,
             "--db", diamond_database

@@ -15,7 +15,7 @@ scripts = ["admin/set_env_vars.sh"]
 # dependencencies to install.
 [feature.typical-non-python.dependencies]
 # <= because of https://github.com/wwood/singlem/issues/305
-diamond = ">=2.2.3"  # some issues e.g. RAM before this, though not extensively tested.
+diamond = ">=2.2.9"
 hmmer = "*"
 orfm = ">=2.1.1" #2.1.0 was fail.
 mfqe = "*"
@@ -41,6 +41,7 @@ zstandard = "*"  # zenodo_backpack needs it to unpack .tar.zst metapackages on p
 graftm = "*"
 numpy = "*"
 scipy = "*"  # Used by condense --joint NNLS deconvolution
+osqp = ">=1.0,<2"
 
 # These dependencies are used alongside the "typical" ones listed above.
 [feature.main.dependencies]

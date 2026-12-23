@@ -24,17 +24,10 @@ class JointDeconvolver:
     '''Joint SingleM + weebill taxonomic profiling by penalised, weighted,
     non-negative least-squares deconvolution.
 
-    Replaces condense's heuristic EM + trimmed-mean tree-condense with a single
-    optimisation per sample:
-
-        minimise_{a>=0}  || W^(1/2) (b - A a) ||_2^2  +  l1_penalty * sum(a)
-
-    where a is genome-equivalent coverage over an augmented GTDB tree (one column
-    per candidate species plus one "novel-at-clade" column per clade SingleM
-    signal only resolves to). The observation blocks are the SingleM marker
-    coverages (b = M a), the weebill effective coverages (b = alpha * a), and
-    high-weight zero rows for DB-candidate species weebill did not report. alpha is
-    fit by variable projection; SingleM rows are robustified by IRLS.'''
+    Each candidate has one global coverage. On each observed marker it
+    contributes that coverage once, split across compatible rows if needed.
+    The sparse quadratic program is rebuilt after taxonomy changes and
+    reweighted by IRLS within each fit.'''
 
     def solve(self, sample, sample_otus, weebill_hits, domain_marker_counts=None, alpha=None,
               l1_penalty=1.0, absence_weight=100.0, weebill_weight=150.0, min_markers=3,
@@ -45,371 +38,313 @@ class JointDeconvolver:
               pin_weebill_species=False, domain_coverage_estimates=None,
               novel_budget_weight=1000.0,
               trim_percent=DEFAULT_TRIM_PERCENT / 100.0):
-        try:
-            from scipy.optimize import minimize
-            from scipy.sparse import csr_matrix
-        except ImportError:
-            raise Exception("condense --joint requires scipy, which could not be imported")
-
-        columns, singlem_rows, observed_marker_count, unique_marker_count, unique_marker_coverage, \
+        columns, singlem_rows, observed_markers, unique_markers, unique_marker_coverage, \
             rollup_per_marker = self._build_columns_and_singlem_rows(sample_otus, weebill_hits, min_markers)
         if len(columns) == 0:
             logging.warning("Sample {}: no SingleM or weebill taxa to deconvolve".format(sample))
             return CondensedCommunityProfile(sample, WordNode(None, 'Root'))
 
-        num_columns = len(columns)
+        # The problem is set up and solved again each time low-coverage columns are
+        # moved up the tree (see below), since moving changes the columns and rows.
+        moved_columns = set()
+        while True:
+            # Rows whose every column is fixed to zero (by the identifiability floor,
+            # pinning, or an earlier move) cannot be explained by anything, so their
+            # coverage would be lost from the profile. Settle them up the tree first.
+            singlem_rows, rollup_per_marker = self._settle_orphan_rows(
+                sample, columns, singlem_rows, weebill_hits, moved_columns, observed_markers,
+                unique_markers, unique_marker_coverage, rollup_per_marker, min_markers,
+                pin_weebill_species)
+            num_columns = len(columns)
+            observed_marker_count = [len(observed_markers.get(i, ())) for i in range(num_columns)]
+            unique_marker_count = [len(unique_markers.get(i, ())) for i in range(num_columns)]
 
-        # Marker-count normalisation: each column's coverage is averaged over its
-        # taxon's full single-copy marker complement, so a column observed on only
-        # a few markers is penalised toward zero by its unobserved markers (the
-        # zero-padding the trimmed-mean condense applies). padding_weight[c] is the
-        # number of unobserved markers for column c.
-        domain_marker_counts = domain_marker_counts or {}
-        padding_weight = np.zeros(num_columns)
-        for idx, column in enumerate(columns):
-            domain = column.key.split(';')[0].replace('d__', '')
-            expected = domain_marker_counts.get(domain, observed_marker_count[idx])
-            padding_weight[idx] = max(0.0, float(expected) - observed_marker_count[idx])
-
-        # SingleM design matrix M (coefficients all 1) and target b_M.
-        row_idx, col_idx = [], []
-        b_singlem = np.empty(len(singlem_rows), dtype=float)
-        for r, (cols, coverage, _) in enumerate(singlem_rows):
-            b_singlem[r] = coverage
-            for c in cols:
-                row_idx.append(r)
-                col_idx.append(c)
-        num_singlem = len(singlem_rows)
-        if num_singlem > 0:
-            M = csr_matrix((np.ones(len(row_idx)), (row_idx, col_idx)),
-                           shape=(num_singlem, num_columns))
-            Mt = M.transpose().tocsr()
-        else:
-            M = Mt = None
-
-        # Weebill presence rows (coefficient alpha) and absence rows (zero target).
-        weebill_col, weebill_eff, absence_col = [], [], []
-        for idx, column in enumerate(columns):
-            if column.kind != 'species':
-                continue
-            hit = weebill_hits.get(column.key)
-            if hit is not None:
-                weebill_col.append(idx)
-                weebill_eff.append(hit.eff_cov)
-            else:
-                absence_col.append(idx)
-        weebill_col = np.array(weebill_col, dtype=int)
-        weebill_eff = np.array(weebill_eff, dtype=float)
-        # weebill_w (per-species deference weight) is set below, after alpha is anchored,
-        # so the adaptive path can compare each species' marker coverage to weebill's.
-        absence_col = np.array(absence_col, dtype=int)
-
-        centres = self._column_marker_centres(columns, unique_marker_coverage, num_columns, min_markers)
-        # A rolled-up novel placement is held to the zero-padded trimmed mean of its
-        # per-marker coverage over its domain's full marker complement -- the same summary
-        # the standard condense computes for a taxon. A placement seen on nearly its whole
-        # complement (coherent novelty) keeps its coverage; one seen on a handful of
-        # markers (a misassignment sink) is padded with zeros toward its noise floor and
-        # the spikes are trimmed, so it cannot inflate into fabricated novelty.
-        for placement, per_marker_coverages in rollup_per_marker.items():
-            domain = columns[placement].key.split(';')[0].replace('d__', '')
-            total = max(domain_marker_counts.get(domain, len(per_marker_coverages)),
-                        len(per_marker_coverages))
-            padded = per_marker_coverages + [0.0] * (total - len(per_marker_coverages))
-            ceiling = _tmean(padded, trim_percent) if trim_percent > 0 else sum(padded) / total
-            centres[placement] = min(centres[placement], ceiling)
-
-        # Alpha, the scale between weebill's coverage units and SingleM's, is anchored to
-        # the species' unambiguous marker coverages -- evidence that does not depend on
-        # the fit. Estimating it from the fitted coverages instead is degenerate as soon
-        # as the model defers to weebill: the fit then sits at a = e/alpha, which satisfies
-        # the weebill rows for *any* alpha, so alpha is pinned only by whatever weight the
-        # SingleM rows still carry, and it drifts. Alpha drifting is not a cosmetic
-        # problem: the weebill-supported species are placed on weebill's scale while the
-        # novel columns, which weebill cannot see, stay on SingleM's, and a profile whose
-        # taxa are on two different scales has the wrong composition even when every
-        # individual coverage looks plausible.
-        if alpha is None:
-            current_alpha = 1.0
-            fit_alpha = len(weebill_col) > 0
-            # Any unambiguous marker will do to anchor the scale, so this does not wait
-            # for the min_markers the coherence ceiling insists on: a noisy anchor from
-            # one marker is worth more than an alpha free to drift.
-            ratios = []
-            for i, c in enumerate(weebill_col):
-                markers = unique_marker_coverage.get(int(c))
-                if not markers:
-                    continue
-                singlem_coverage = float(np.median(list(markers.values())))
-                if singlem_coverage > 0:
-                    ratios.append(weebill_eff[i] / singlem_coverage)
-            if len(ratios) > 0:
-                current_alpha = float(np.median(ratios))
-                fit_alpha = False
-                logging.info("Anchored alpha={:.4f} to the unambiguous marker coverage of {} "
-                             "weebill species".format(current_alpha, len(ratios)))
-        else:
-            current_alpha = float(alpha)
-            fit_alpha = False
-
-        # Deferring to weebill is a ceiling, not just a quadratic pull. The weebill rows are
-        # a squared penalty on an absolute residual, so a species can be dragged far
-        # above weebill's value whenever enough SingleM rows want it there: in known50,
-        # weebill puts S. sp900091845 at 0.19x (it is truly absent) and the model gave it
-        # 14x, because thirty Streptomyces rows carrying ~1000x each outvote one weebill
-        # row, and the novel column that should have taken the coverage is priced out of
-        # the row by the padding ridge. A rare species then becomes the cheapest sink in
-        # its genus. Weebill's effective coverage is a fixed multiple of the truth to
-        # within a few percent over a 300-fold range, so a species it reports has no
-        # business sitting far above e/alpha, and the one-sided coherence ceiling already
-        # in the objective is the natural place to say so. Slack is allowed because weebill
-        # is biased upward near its detection limit and falls back to an integer k-mer
-        # multiplicity at high coverage; the ceiling is meant to stop a species absorbing
-        # a clade's ambiguous coverage, not to pin it to weebill's third decimal place.
-        for i, c in enumerate(weebill_col):
-            centres[c] = min(centres[c], weebill_ceiling * weebill_eff[i] / current_alpha)
-
-        # Adaptive per-species deference. The fixed weebill_weight is a compromise: raise
-        # it and the fit tracks weebill's precise genome-wide coverage, which is right when
-        # weebill names the organism that was actually sequenced (a known species); lower
-        # it and SingleM's markers can overrule weebill, which is right when weebill has
-        # matched a diverged strain to the wrong database representative. Neither is
-        # right everywhere, but the sample says which case each species is in: a species
-        # whose own unambiguous markers read the coverage weebill implies (weebill_eff/alpha)
-        # is corroborated, and one whose markers disagree is where weebill and SingleM
-        # genuinely conflict. Alpha is the community-median of exactly this ratio, so
-        # agreement is measured against it for free. The multiplier only ever raises the
-        # weight above the base -- a disagreeing species keeps the base weight that the
-        # novel-strain benchmarks are tuned for, while a corroborated one is trusted up
-        # to weebill_weight_max_multiplier times as much. Species with no unambiguous
-        # markers (including weebill-only injections) have no independent evidence and keep
-        # the base weight.
-        weebill_w = np.full(len(weebill_col), float(weebill_weight))
-        if adaptive_weebill_weight and len(weebill_col) > 0 and current_alpha > 0:
-            for i, c in enumerate(weebill_col):
-                markers = unique_marker_coverage.get(int(c))
-                if not markers:
-                    continue
-                observed = float(np.median(list(markers.values())))
-                predicted = weebill_eff[i] / current_alpha
-                lo, hi = min(observed, predicted), max(observed, predicted)
-                if hi < robust_coverage_floor:
-                    continue  # both near zero; no informative ratio
-                agreement = lo / hi if hi > 0 else 0.0  # in [0, 1]; 1 == exact match
-                weebill_w[i] = float(weebill_weight) * (1.0 + (weebill_weight_max_multiplier - 1.0) * agreement)
-            logging.info("Adaptive weebill weight over {} species: multiplier median {:.1f}, max {:.1f}".format(
-                len(weebill_w), float(np.median(weebill_w / weebill_weight)), float(np.max(weebill_w / weebill_weight))))
-
-        logging.info("Joint deconvolution of sample {}: {} columns ({} weebill species, {} SingleM-only "
-            "candidates), {} SingleM rows".format(sample, num_columns, len(weebill_col), len(absence_col), num_singlem))
-
-        # Identifiability floor: a taxon with no weebill support must be uniquely
-        # resolved by at least min_markers markers, otherwise its coverage is
-        # fixed to zero. This suppresses false positives that ride on a single
-        # uniquely-assigned marker amid windows shared with a weebill-supported
-        # neighbour. Weebill-detected species (including weebill-only injections) are
-        # exempt, since weebill itself provides the evidence.
-        #
-        # Novel columns are held to the same floor. Nothing else constrains them --
-        # they have no weebill observation to answer to and no absence row -- so a novel
-        # column is the cheapest place in the model for coverage that the species
-        # columns cannot explain, and one that no read resolved to will still collect
-        # whatever is left over. Requiring reads that resolve to the clade and no
-        # deeper is what earns it a coverage.
-        weebill_columns = set(int(c) for c in weebill_col)
-        bounds = [(0.0, None)] * num_columns
-        num_fixed = 0
-        if min_markers > 0:
-            for j, column in enumerate(columns):
-                if j not in weebill_columns and unique_marker_count[j] < min_markers:
-                    bounds[j] = (0.0, 0.0)
-                    num_fixed += 1
-        if num_fixed > 0:
-            logging.info("Fixed {} weebill-unsupported columns to zero (< {} unique markers)".format(
-                num_fixed, min_markers))
-
-        # Pinning: species-level assignments come from weebill alone. Each weebill-supported
-        # species is fixed at e/alpha and every DB species weebill did not report is fixed
-        # at zero, leaving only the novel (clade) columns free. The SingleM rows are
-        # deliberately kept: with the species terms held by equality bounds, each row
-        # becomes an observation of its novel columns against whatever coverage the
-        # pinned species cannot explain, so higher ranks stay on SingleM's evidence.
-        #
-        # The padding ridge and the coherence ceiling are lifted off the pinned columns.
-        # Both exist to argue a species down toward what its own markers support, and
-        # under a pin there is nothing left to argue with -- the padding ridge in
-        # particular is what under-calls a species at 0.2x, where most of its markers go
-        # unsequenced and it is charged for every one of them.
-        pinned_columns = set()
-        if pin_weebill_species and len(weebill_col) > 0:
-            if current_alpha <= 0:
-                raise Exception("Cannot pin weebill species with alpha={}".format(current_alpha))
-            fit_alpha = False  # degenerate: the fit sits at e/alpha for any alpha
-            pinned_values = weebill_eff / current_alpha
-            for i, c in enumerate(weebill_col):
-                value = float(pinned_values[i])
-                bounds[c] = (value, value)
-                padding_weight[c] = 0.0
-                centres[c] = np.inf
-                pinned_columns.add(int(c))
-            for c in absence_col:
-                bounds[int(c)] = (0.0, 0.0)
-            logging.info("Pinned {} weebill species to their own coverage ({:.2f}x total) and "
-                "fixed {} unreported DB species to zero".format(
-                    len(weebill_col), float(np.sum(pinned_values)), len(absence_col)))
-
-        # Novel budget. Each domain's community coverage is estimated from the markers
-        # alone (see Condenser._domain_coverage_estimates); what weebill's species in that
-        # domain do not account for is the most its novel columns can honestly claim.
-        # Applied as a one-sided ceiling on the domain's novel total, never as an
-        # allocation to be spent: on cami2 weebill detects only 647x where the markers see
-        # 1173x, and handing that 526x shortfall to novel columns would book a detection
-        # failure as novelty. As a ceiling it simply does not bind there, while on
-        # communities that are wholly known -- where weebill's species already meet or
-        # exceed the marker total -- the budget is zero and the novel columns, which
-        # currently fabricate 60-70x of lineages that are not present, are shut off.
-        novel_budget_groups = []
-        if domain_coverage_estimates:
-            novel_by_domain = {}
-            for j, column in enumerate(columns):
-                if column.kind != 'novel':
-                    continue
+            # Marker-count normalisation: each column's coverage is averaged over its
+            # taxon's full single-copy marker complement, so a column observed on only
+            # a few markers is penalised toward zero by its unobserved markers (the
+            # zero-padding the trimmed-mean condense applies). padding_weight[c] is the
+            # number of unobserved markers for column c.
+            domain_marker_counts = domain_marker_counts or {}
+            padding_weight = np.zeros(num_columns)
+            for idx, column in enumerate(columns):
                 domain = column.key.split(';')[0].replace('d__', '')
-                novel_by_domain.setdefault(domain, []).append(j)
-            weebill_by_domain = {}
-            for i, c in enumerate(weebill_col):
-                domain = columns[int(c)].key.split(';')[0].replace('d__', '')
-                weebill_by_domain[domain] = weebill_by_domain.get(domain, 0.0) + \
-                    float(weebill_eff[i]) / current_alpha
-            for domain, cols in sorted(novel_by_domain.items()):
-                estimate = domain_coverage_estimates.get(domain)
-                if estimate is None:
+                expected = domain_marker_counts.get(domain, observed_marker_count[idx])
+                padding_weight[idx] = max(0.0, float(expected) - observed_marker_count[idx])
+
+            num_singlem = len(singlem_rows)
+
+            # Weebill observations and absence penalties (zero target).
+            weebill_col, weebill_eff, absence_col = [], [], []
+            for idx, column in enumerate(columns):
+                if column.kind != 'species':
                     continue
-                budget = max(0.0, float(estimate) - weebill_by_domain.get(domain, 0.0))
-                novel_budget_groups.append((np.array(cols, dtype=int), budget))
-                logging.info("Novel budget for {}: {:.2f}x (markers {:.2f}x - weebill species "
-                    "{:.2f}x) over {} novel columns".format(
-                        domain, budget, float(estimate), weebill_by_domain.get(domain, 0.0), len(cols)))
+                hit = weebill_hits.get(column.key)
+                if hit is not None:
+                    weebill_col.append(idx)
+                    weebill_eff.append(hit.eff_cov)
+                else:
+                    absence_col.append(idx)
+            weebill_col = np.array(weebill_col, dtype=int)
+            weebill_eff = np.array(weebill_eff, dtype=float)
+            # weebill_w (per-species deference weight) is set below, after alpha is anchored,
+            # so the adaptive path can compare each species' marker coverage to weebill's.
+            absence_col = np.array(absence_col, dtype=int)
 
-        a = np.zeros(num_columns)
-        for c in pinned_columns:
-            a[c] = bounds[c][0]
-        singlem_weights = np.ones(num_singlem)
+            centres = self._column_marker_centres(columns, unique_marker_coverage, num_columns, min_markers)
+            # A rolled-up novel placement is held to the zero-padded trimmed mean of its
+            # per-marker coverage over its domain's full marker complement -- the same summary
+            # the standard condense computes for a taxon. A placement seen on nearly its whole
+            # complement (coherent novelty) keeps its coverage; one seen on a handful of
+            # markers (a misassignment sink) is padded with zeros toward its noise floor and
+            # the spikes are trimmed, so it cannot inflate into fabricated novelty.
+            for placement, per_marker_coverages in rollup_per_marker.items():
+                domain = columns[placement].key.split(';')[0].replace('d__', '')
+                total = max(domain_marker_counts.get(domain, len(per_marker_coverages)),
+                            len(per_marker_coverages))
+                padded = per_marker_coverages + [0.0] * (total - len(per_marker_coverages))
+                ceiling = _tmean(padded, trim_percent) if trim_percent > 0 else sum(padded) / total
+                centres[placement] = min(centres[placement], ceiling)
 
-        def optimise(current_a, current_alpha, singlem_weights):
-            """Optimise once for the currently permitted candidate columns."""
-            a = current_a
-            def objective(x):
-                f = 0.0
-                g = np.zeros(num_columns)
-                if num_singlem > 0:
-                    residual = b_singlem - M.dot(x)
-                    weighted_residual = singlem_weights * residual
-                    f += float(np.dot(weighted_residual, residual))
-                    g += -2.0 * Mt.dot(weighted_residual)
-                if len(weebill_col) > 0 and current_alpha > 0:
-                    # The residual is taken in SingleM's units, (e/alpha - a), not
-                    # weebill's, (e - alpha*a). The two differ by a factor of alpha^2 in the
-                    # objective, which is to say weebill_weight -- how far the model is
-                    # willing to be moved off its markers by weebill -- would otherwise be
-                    # scaled by the very calibration constant it is meant to be
-                    # independent of. That coupling is what makes a mis-estimated alpha
-                    # so much worse than a wrong scale: it also quietly changes how much
-                    # weebill is trusted, and in the direction that hurts, since alpha is
-                    # underestimated precisely at the low coverages where SingleM's
-                    # markers are least informative and weebill should be deferred to most.
-                    # In these units weebill's leverage against the marker block is
-                    # weebill_weight versus the domain's marker count, whatever alpha is.
-                    a_weebill = x[weebill_col]
-                    residual_weebill = weebill_eff / current_alpha - a_weebill
-                    f += float(np.dot(weebill_w, residual_weebill * residual_weebill))
-                    np.add.at(g, weebill_col, -2.0 * weebill_w * residual_weebill)
-                if len(absence_col) > 0:
-                    a_absent = x[absence_col]
-                    f += absence_weight * float(np.dot(a_absent, a_absent))
-                    np.add.at(g, absence_col, 2.0 * absence_weight * a_absent)
-                # Marker-count normalisation (zero-padding of unobserved markers).
-                f += float(np.dot(padding_weight, x * x))
-                g += 2.0 * padding_weight * x
-                # Marker coherence: a taxon's coverage may not exceed what its own
-                # markers agree on. Coverage is near-uniform across a genome's
-                # single-copy markers, so a column whose markers mostly read 3x is a
-                # 3x organism even if two of them read 1100x -- those two are being
-                # fed by something else that shares the window. Least squares is a
-                # mean, so without this the two spikes carry the column away, and the
-                # row weighting cannot see it: judged against the whole sample, 1100x
-                # is merely abundant, and it is only against the column's *own* other
-                # markers that it is absurd. One-sided, because a column sitting below
-                # its markers' centre is the weebill and absence terms doing their job.
-                excess = np.maximum(x - centres, 0.0)
-                f += coherence_weight * float(np.dot(excess, excess))
-                g += 2.0 * coherence_weight * excess
-                # Novel budget: one-sided, on the domain's novel total rather than on any
-                # single column, because the budget is a statement about how much novelty
-                # the domain can contain and not about which clade holds it.
-                for cols, budget in novel_budget_groups:
-                    over = float(np.sum(x[cols])) - budget
-                    if over > 0.0:
-                        f += novel_budget_weight * over * over
-                        g[cols] += 2.0 * novel_budget_weight * over
-                f += l1_penalty * float(np.sum(x))
-                g += l1_penalty
-                return f, g
+            # Alpha, the scale between weebill's coverage units and SingleM's, is anchored to
+            # the species' unambiguous marker coverages -- evidence that does not depend on
+            # the fit. Estimating it from the fitted coverages instead is degenerate as soon
+            # as the model defers to weebill: the fit then sits at a = e/alpha, which satisfies
+            # the weebill rows for *any* alpha, so alpha is pinned only by whatever weight the
+            # SingleM rows still carry, and it drifts. Alpha drifting is not a cosmetic
+            # problem: the weebill-supported species are placed on weebill's scale while the
+            # novel columns, which weebill cannot see, stay on SingleM's, and a profile whose
+            # taxa are on two different scales has the wrong composition even when every
+            # individual coverage looks plausible.
+            if alpha is None:
+                current_alpha = 1.0
+                fit_alpha = len(weebill_col) > 0
+                # Any unambiguous marker will do to anchor the scale, so this does not wait
+                # for the min_markers the coherence ceiling insists on: a noisy anchor from
+                # one marker is worth more than an alpha free to drift.
+                ratios = []
+                for i, c in enumerate(weebill_col):
+                    markers = unique_marker_coverage.get(int(c))
+                    if not markers:
+                        continue
+                    singlem_coverage = float(np.median(list(markers.values())))
+                    if singlem_coverage > 0:
+                        ratios.append(weebill_eff[i] / singlem_coverage)
+                if len(ratios) > 0:
+                    current_alpha = float(np.median(ratios))
+                    fit_alpha = False
+                    logging.info("Anchored alpha={:.4f} to the unambiguous marker coverage of {} "
+                                 "weebill species".format(current_alpha, len(ratios)))
+            else:
+                current_alpha = float(alpha)
+                fit_alpha = False
+            if not np.isfinite(current_alpha) or current_alpha <= 0:
+                raise ValueError("Joint deconvolution requires a positive finite alpha")
+
+            # Deferring to weebill is a ceiling, not just a quadratic pull. The weebill rows are
+            # a squared penalty on an absolute residual, so a species can be dragged far
+            # above weebill's value whenever enough SingleM rows want it there: in known50,
+            # weebill puts S. sp900091845 at 0.19x (it is truly absent) and the model gave it
+            # 14x, because thirty Streptomyces rows carrying ~1000x each outvote one weebill
+            # row, and the novel column that should have taken the coverage is priced out of
+            # the row by the padding ridge. A rare species then becomes the cheapest sink in
+            # its genus. Weebill's effective coverage is a fixed multiple of the truth to
+            # within a few percent over a 300-fold range, so a species it reports has no
+            # business sitting far above e/alpha, and the one-sided coherence ceiling already
+            # in the objective is the natural place to say so. Slack is allowed because weebill
+            # is biased upward near its detection limit and falls back to an integer k-mer
+            # multiplicity at high coverage; the ceiling is meant to stop a species absorbing
+            # a clade's ambiguous coverage, not to pin it to weebill's third decimal place.
+            for i, c in enumerate(weebill_col):
+                centres[c] = min(centres[c], weebill_ceiling * weebill_eff[i] / current_alpha)
+
+            # Adaptive per-species deference. The fixed weebill_weight is a compromise: raise
+            # it and the fit tracks weebill's precise genome-wide coverage, which is right when
+            # weebill names the organism that was actually sequenced (a known species); lower
+            # it and SingleM's markers can overrule weebill, which is right when weebill has
+            # matched a diverged strain to the wrong database representative. Neither is
+            # right everywhere, but the sample says which case each species is in: a species
+            # whose own unambiguous markers read the coverage weebill implies (weebill_eff/alpha)
+            # is corroborated, and one whose markers disagree is where weebill and SingleM
+            # genuinely conflict. Alpha is the community-median of exactly this ratio, so
+            # agreement is measured against it for free. The multiplier only ever raises the
+            # weight above the base -- a disagreeing species keeps the base weight that the
+            # novel-strain benchmarks are tuned for, while a corroborated one is trusted up
+            # to weebill_weight_max_multiplier times as much. Species with no unambiguous
+            # markers (including weebill-only injections) have no independent evidence and keep
+            # the base weight.
+            weebill_w = np.full(len(weebill_col), float(weebill_weight))
+            if adaptive_weebill_weight and len(weebill_col) > 0 and current_alpha > 0:
+                for i, c in enumerate(weebill_col):
+                    markers = unique_marker_coverage.get(int(c))
+                    if not markers:
+                        continue
+                    observed = float(np.median(list(markers.values())))
+                    predicted = weebill_eff[i] / current_alpha
+                    lo, hi = min(observed, predicted), max(observed, predicted)
+                    if hi < robust_coverage_floor:
+                        continue  # both near zero; no informative ratio
+                    agreement = lo / hi if hi > 0 else 0.0  # in [0, 1]; 1 == exact match
+                    weebill_w[i] = float(weebill_weight) * (1.0 + (weebill_weight_max_multiplier - 1.0) * agreement)
+                logging.info("Adaptive weebill weight over {} species: multiplier median {:.1f}, max {:.1f}".format(
+                    len(weebill_w), float(np.median(weebill_w / weebill_weight)), float(np.max(weebill_w / weebill_weight))))
+
+            logging.info("Joint deconvolution of sample {}: {} columns ({} weebill species, {} SingleM-only "
+                "candidates), {} SingleM rows".format(sample, num_columns, len(weebill_col), len(absence_col), num_singlem))
+
+            # Identifiability floor: a taxon with no weebill support must be uniquely
+            # resolved by at least min_markers markers, otherwise its coverage is
+            # fixed to zero. This suppresses false positives that ride on a single
+            # uniquely-assigned marker amid windows shared with a weebill-supported
+            # neighbour. Weebill-detected species (including weebill-only injections) are
+            # exempt, since weebill itself provides the evidence.
+            #
+            # Novel columns are held to the same floor. Nothing else constrains them --
+            # they have no weebill observation to answer to and no absence row -- so a novel
+            # column is the cheapest place in the model for coverage that the species
+            # columns cannot explain, and one that no read resolved to will still collect
+            # whatever is left over. Requiring reads that resolve to the clade and no
+            # deeper is what earns it a coverage.
+            weebill_columns = set(int(c) for c in weebill_col)
+            bounds = [(0.0, None)] * num_columns
+            num_fixed = 0
+            if min_markers > 0:
+                for j, column in enumerate(columns):
+                    if j not in weebill_columns and unique_marker_count[j] < min_markers:
+                        bounds[j] = (0.0, 0.0)
+                        num_fixed += 1
+            if num_fixed > 0:
+                logging.info("Fixed {} weebill-unsupported columns to zero (< {} unique markers)".format(
+                    num_fixed, min_markers))
+            # A column whose coverage was moved up the tree has no rows left; keep it at zero.
+            for j in moved_columns:
+                bounds[j] = (0.0, 0.0)
+
+            # Pinning: species-level assignments come from weebill alone. Each weebill-supported
+            # species is fixed at e/alpha and every DB species weebill did not report is fixed
+            # at zero, leaving only the novel (clade) columns free. The SingleM rows are
+            # deliberately kept: with the species terms held by equality bounds, each row
+            # becomes an observation of its novel columns against whatever coverage the
+            # pinned species cannot explain, so higher ranks stay on SingleM's evidence.
+            #
+            # The padding ridge and the coherence ceiling are lifted off the pinned columns.
+            # Both exist to argue a species down toward what its own markers support, and
+            # under a pin there is nothing left to argue with -- the padding ridge in
+            # particular is what under-calls a species at 0.2x, where most of its markers go
+            # unsequenced and it is charged for every one of them.
+            pinned_columns = set()
+            if pin_weebill_species and len(weebill_col) > 0:
+                fit_alpha = False  # degenerate: the fit sits at e/alpha for any alpha
+                pinned_values = weebill_eff / current_alpha
+                for i, c in enumerate(weebill_col):
+                    value = float(pinned_values[i])
+                    bounds[c] = (value, value)
+                    padding_weight[c] = 0.0
+                    centres[c] = np.inf
+                    pinned_columns.add(int(c))
+                for c in absence_col:
+                    bounds[int(c)] = (0.0, 0.0)
+                logging.info("Pinned {} weebill species to their own coverage ({:.2f}x total) and "
+                    "fixed {} unreported DB species to zero".format(
+                        len(weebill_col), float(np.sum(pinned_values)), len(absence_col)))
+
+            # Novel budget. Each domain's community coverage is estimated from the markers
+            # alone (see Condenser._domain_coverage_estimates); what weebill's species in that
+            # domain do not account for is the most its novel columns can honestly claim.
+            # Applied as a one-sided ceiling on the domain's novel total, never as an
+            # allocation to be spent: on cami2 weebill detects only 647x where the markers see
+            # 1173x, and handing that 526x shortfall to novel columns would book a detection
+            # failure as novelty. As a ceiling it simply does not bind there, while on
+            # communities that are wholly known -- where weebill's species already meet or
+            # exceed the marker total -- the budget is zero and the novel columns, which
+            # currently fabricate 60-70x of lineages that are not present, are shut off.
+            novel_budget_groups = []
+            if domain_coverage_estimates:
+                novel_by_domain = {}
+                for j, column in enumerate(columns):
+                    if column.kind != 'novel':
+                        continue
+                    domain = column.key.split(';')[0].replace('d__', '')
+                    novel_by_domain.setdefault(domain, []).append(j)
+                weebill_by_domain = {}
+                for i, c in enumerate(weebill_col):
+                    domain = columns[int(c)].key.split(';')[0].replace('d__', '')
+                    weebill_by_domain[domain] = weebill_by_domain.get(domain, 0.0) + \
+                        float(weebill_eff[i]) / current_alpha
+                for domain, cols in sorted(novel_by_domain.items()):
+                    estimate = domain_coverage_estimates.get(domain)
+                    if estimate is None:
+                        continue
+                    budget = max(0.0, float(estimate) - weebill_by_domain.get(domain, 0.0))
+                    novel_budget_groups.append((np.array(cols, dtype=int), budget))
+                    logging.info("Novel budget for {}: {:.2f}x (markers {:.2f}x - weebill species "
+                        "{:.2f}x) over {} novel columns".format(
+                            domain, budget, float(estimate), weebill_by_domain.get(domain, 0.0), len(cols)))
+
+            # Eliminate fixed columns, retaining pins exactly even below the output
+            # threshold. If everything is fixed, no fit or move-up is needed.
+            a = np.array([lower for lower, _ in bounds])
+            free = [j for j, (_, upper) in enumerate(bounds) if upper is None]
+            if not free:
+                break
+
+            # In SingleM units the weebill penalty is w * (a - e/alpha)^2.
+            # Only its linear coefficient changes with alpha. Scaling the
+            # quadratic coefficient too would change weebill's leverage.
+            quadratic = padding_weight.copy()
+            quadratic[absence_col] += absence_weight
+            quadratic[weebill_col] += weebill_w
+            linear = np.full(num_columns, float(l1_penalty))
+            linear[weebill_col] -= 2.0 * weebill_w * weebill_eff / current_alpha
+            problem = _MarkerAllocationQP(
+                singlem_rows, free, a, quadratic, linear, centres, coherence_weight,
+                novel_budget_groups, novel_budget_weight)
 
             for outer in range(max_outer_iterations):
-                result = minimize(objective, a, jac=True, method='L-BFGS-B', bounds=bounds)
-                new_a = np.maximum(result.x, 0.0)
+                fitted, residuals = problem.solve()
+                delta = np.max(np.abs(fitted - a[free]))
+                a[free] = fitted
 
-                # Alpha update: the median of the per-species coverage ratios, not a
-                # least-squares projection. Least squares weights each species by its
-                # coverage squared, so the single most abundant species sets alpha
-                # almost alone -- and if that species is over-fit (ambiguous coverage
-                # in a clade has to land somewhere), alpha falls to accommodate it,
-                # which loosens the weebill constraint on every other species and lets
-                # the over-fit grow. The median of ratios is scale-invariant and
-                # cannot be moved by one species, so alpha stays a calibration
-                # between weebill's and SingleM's coverage units rather than becoming a
-                # free parameter that absorbs the model's mistakes.
+                # A median ratio keeps the most abundant species from setting
+                # the scale alone when there were no unique markers to anchor it.
                 new_alpha = current_alpha
-                if fit_alpha and len(weebill_col) > 0:
-                    a_weebill = new_a[weebill_col]
+                if fit_alpha:
+                    a_weebill = a[weebill_col]
                     usable = a_weebill > alpha_min_coverage
                     if np.any(usable):
                         new_alpha = float(np.median(weebill_eff[usable] / a_weebill[usable]))
                     if not np.isfinite(new_alpha) or new_alpha <= 0:
                         new_alpha = current_alpha
-
-                # IRLS reweighting of SingleM rows (bisquare on relative residuals).
-                if num_singlem > 0:
-                    singlem_weights = self._bisquare_weights(
-                        b_singlem - M.dot(new_a), b_singlem,
-                        coverage_floor=robust_coverage_floor, min_weight=robust_min_weight)
-
-                converged = (np.max(np.abs(new_a - a)) < tolerance and abs(new_alpha - current_alpha) < tolerance)
-                a, current_alpha = new_a, new_alpha
+                converged = delta < tolerance and abs(new_alpha - current_alpha) < tolerance
+                current_alpha = new_alpha
                 if converged:
-                    logging.debug("Joint deconvolution converged after {} iterations".format(outer + 1))
+                    logging.debug("Joint deconvolution converged after %d iterations", outer + 1)
                     break
-            return a, current_alpha, singlem_weights
+                if outer + 1 < max_outer_iterations:
+                    if fit_alpha:
+                        linear[weebill_col] = l1_penalty - 2.0 * weebill_w * weebill_eff / current_alpha
+                    weights = self._bisquare_weights(
+                        residuals, problem.observed, coverage_floor=robust_coverage_floor,
+                        min_weight=robust_min_weight) if num_singlem else None
+                    problem.update(linear[free], weights)
+            else:
+                logging.debug("Joint deconvolution reached the IRLS limit of %d iterations",
+                              max_outer_iterations)
 
-        # First obtain provisional coverages for every eligible column. Then
-        # remove low-coverage SingleM-only candidates and solve again. Repeat
-        # until the active set is stable. Weebill-supported species are exempt:
-        # genome-wide evidence can support them below SingleM's general taxon
-        # coverage threshold.
-        while True:
-            a, current_alpha, singlem_weights = optimise(a, current_alpha, singlem_weights)
-            newly_fixed = []
+            # Refit after moving sub-threshold SingleM-only columns. Each
+            # remapping can change which rows must share a column's coverage.
+            low_columns = []
             if min_singlem_coverage is not None and min_singlem_coverage > 0:
-                for j in range(num_columns):
-                    if j not in weebill_columns and bounds[j] != (0.0, 0.0) and a[j] < min_singlem_coverage:
-                        bounds[j] = (0.0, 0.0)
-                        newly_fixed.append(j)
-            if len(newly_fixed) == 0:
+                low_columns = [j for j in range(num_columns)
+                               if j not in weebill_columns and bounds[j] != (0.0, 0.0)
+                               and a[j] < min_singlem_coverage]
+            if len(low_columns) == 0:
                 break
-            a[newly_fixed] = 0.0
-            logging.info("Removed {} SingleM-only candidates below {:.2f} coverage; re-optimising".format(
-                len(newly_fixed), min_singlem_coverage))
+            singlem_rows, rollup_per_marker, num_discarded = self._move_low_columns_up(
+                low_columns, moved_columns, columns, singlem_rows, observed_markers,
+                unique_markers, unique_marker_coverage, rollup_per_marker)
+            logging.info("Moved {} SingleM-only candidates below {:.2f} coverage up the tree ({} at domain "
+                "level discarded); re-optimising".format(
+                    len(low_columns), min_singlem_coverage, num_discarded))
 
         logging.info("Joint deconvolution of sample {}: alpha={:.4f}, total coverage={:.2f}".format(
             sample, current_alpha, float(np.sum(a))))
@@ -681,9 +616,7 @@ class JointDeconvolver:
             columns, singlem_rows, novel_key_to_index,
             observed_markers, unique_markers, unique_marker_coverage, min_markers)
 
-        observed_marker_count = [len(observed_markers.get(i, ())) for i in range(len(columns))]
-        unique_marker_count = [len(unique_markers.get(i, ())) for i in range(len(columns))]
-        return (columns, singlem_rows, observed_marker_count, unique_marker_count,
+        return (columns, singlem_rows, observed_markers, unique_markers,
                 unique_marker_coverage, rollup_per_marker)
 
     def _rollup_novel_columns(self, columns, singlem_rows, novel_key_to_index,
@@ -838,6 +771,234 @@ class JointDeconvolver:
                 rollup_per_marker[placement] = list(per_marker.values())
         return rows, rollup_per_marker
 
+    def _settle_orphan_rows(self, sample, columns, singlem_rows, weebill_hits, moved_columns,
+                            observed_markers, unique_markers, unique_marker_coverage,
+                            rollup_per_marker, min_markers, pin_weebill_species):
+        '''Move each orphan row -- a SingleM row whose every column will be fixed to zero
+        -- up the tree onto a novel column that can take its coverage. Returns
+        (singlem_rows, rollup_per_marker); mutates columns and the marker dicts in place.
+
+        Columns are fixed to zero by the identifiability floor (a column not supported
+        by weebill with fewer than min_markers unique markers), by pinning (every
+        database species weebill did not report), and by an earlier move up the tree.
+        A row all of whose columns are fixed has nothing to explain it, so its reads
+        are lost from the profile altogether -- the reads of a rare species seen on one
+        or two markers, or of a species weebill misses, which are still evidence of
+        their genus, family and so on up to the domain. The standard condense keeps
+        them, since a taxon's reads count towards each of its ancestors' trimmed means.
+
+        Each orphan row is anchored at the deepest clade containing all its columns
+        (the parent genus, for a row of one species). Rows then settle bottom-up, as
+        in _rollup_novel_columns: at the first clade, anchor first, whose novel column
+        is already free, or whose rows gather min_markers distinct markers so that
+        it clears the floor. A clade whose novel column was moved for being below the
+        minimum taxon coverage is passed over. Rows still unsettled at the domain are
+        lost, as before.
+
+        A column that receives orphan rows aggregates several sources, so it is given
+        the coherence ceiling of a rolled-up placement. Orphan rows include the
+        enormous rows that misassigned reads produce on a few foreign markers, and the
+        ceiling's zero-padded trimmed mean keeps those from becoming novelty.'''
+        weebill_species = set(j for j, column in enumerate(columns)
+                              if column.kind == 'species' and column.key in weebill_hits)
+        pinning = pin_weebill_species and len(weebill_species) > 0
+        fixed = set(moved_columns)
+        for j, column in enumerate(columns):
+            if j in weebill_species:
+                continue
+            if min_markers > 0 and len(unique_markers.get(j, ())) < min_markers:
+                fixed.add(j)
+            elif pinning and column.kind == 'species':
+                fixed.add(j)
+
+        orphans = [r for r, (cols, _, _) in enumerate(singlem_rows) if all(c in fixed for c in cols)]
+        if len(orphans) == 0:
+            return singlem_rows, rollup_per_marker
+
+        def anchor_of(cols):
+            lineages = [columns[c].key.split(';') for c in cols]
+            shared = []
+            for ranks in zip(*lineages):
+                if len(set(ranks)) != 1:
+                    break
+                shared.append(ranks[0])
+            if len(shared) > 0 and shared[-1].startswith('s__'):
+                shared = shared[:-1]  # a species is not a clade; start at its genus
+            return ';'.join(shared) if len(shared) > 0 else None
+
+        rows_at = {}
+        lost_coverage = 0.0
+        for r in orphans:
+            anchor = anchor_of(singlem_rows[r][0])
+            if anchor is None:
+                lost_coverage += singlem_rows[r][1]  # spans domains: nowhere to settle
+                continue
+            rows_at.setdefault(anchor, []).append(r)
+
+        nodes = set()
+        for anchor in rows_at:
+            ranks = anchor.split(';')
+            for depth in range(1, len(ranks) + 1):
+                nodes.add(';'.join(ranks[:depth]))
+        novel_index = {column.key: i for i, column in enumerate(columns) if column.kind == 'novel'}
+
+        pending = {}  # node -> orphan row indices still rising
+        target_of_row = {}
+        for node in sorted(nodes, key=lambda n: (-len(n.split(';')), n)):
+            rows_here = list(rows_at.get(node, []))
+            for child in [n for n in pending if n.rsplit(';', 1)[0] == node and ';' in n]:
+                rows_here += pending.pop(child)
+            if len(rows_here) == 0:
+                continue
+            col = novel_index.get(node)
+            if col is not None and col in moved_columns:
+                pending[node] = rows_here
+                continue
+            if col is not None and col not in fixed:
+                settle = True
+            else:
+                markers = set(singlem_rows[r][2] for r in rows_here)
+                if col is not None:
+                    markers |= unique_markers.get(col, set())
+                settle = len(markers) >= min_markers
+            if not settle:
+                pending[node] = rows_here
+                continue
+            if col is None:
+                col = len(columns)
+                columns.append(_Column('novel', node, node))
+                novel_index[node] = col
+            for r in rows_here:
+                _, coverage, marker = singlem_rows[r]
+                target_of_row[r] = col
+                unique_markers.setdefault(col, set()).add(marker)
+                observed_markers.setdefault(col, set()).add(marker)
+                marker_coverage = unique_marker_coverage.setdefault(col, {})
+                marker_coverage[marker] = marker_coverage.get(marker, 0.0) + coverage
+        for rows in pending.values():
+            lost_coverage += sum(singlem_rows[r][1] for r in rows)
+        settled_coverage = sum(singlem_rows[r][1] for r in target_of_row)
+        logging.info("Sample {}: settled {} rows ({:.2f}x) whose columns are all fixed to zero onto "
+            "ancestor clades; {} rows ({:.2f}x) found no clade to settle on".format(
+                sample, len(target_of_row), settled_coverage,
+                len(orphans) - len(target_of_row), lost_coverage))
+
+        # Orphan rows that found no clade are dropped; nothing can explain them.
+        merged = {}
+        orphan_set = set(orphans)
+        for r, (cols, coverage, marker) in enumerate(singlem_rows):
+            if r in orphan_set:
+                if r not in target_of_row:
+                    continue
+                cols = [target_of_row[r]]
+            key = (marker, frozenset(cols))
+            merged[key] = merged.get(key, 0.0) + coverage
+        rows = [(sorted(cols), coverage, marker) for (marker, cols), coverage in merged.items()]
+
+        placements = set(rollup_per_marker) | set(target_of_row.values())
+        new_rollup_per_marker = {}
+        for placement in placements:
+            per_marker = {}
+            for cols, coverage, marker in rows:
+                if placement in cols:
+                    per_marker[marker] = per_marker.get(marker, 0.0) + coverage
+            if per_marker:
+                new_rollup_per_marker[placement] = list(per_marker.values())
+        return rows, new_rollup_per_marker
+
+    def _move_low_columns_up(self, low_columns, moved_columns, columns, singlem_rows,
+                             observed_markers, unique_markers, unique_marker_coverage,
+                             rollup_per_marker):
+        '''Move the SingleM evidence of each column in low_columns, whose coverage fell
+        below the minimum taxon coverage, up to the novel column of its nearest
+        ancestor clade, as the standard condense moves the coverage of a low-coverage
+        taxon to its nearest ancestor rather than losing it. Returns (singlem_rows,
+        rollup_per_marker, num_discarded); mutates columns, moved_columns and the
+        marker dicts in place.
+
+        Fixing a low column to zero instead loses its reads from the profile entirely
+        unless another column in the same rows can take them, and the reads of a
+        low-coverage genus often have no other candidate. On a shallowly sequenced
+        sample many taxa are near the threshold, so this underestimates the total
+        community coverage.
+
+        The target is the nearest ancestor whose novel column is not itself among the
+        low columns, created if absent. It inherits the moved column's rows and
+        unique and observed markers, so it clears the identifiability floor that the
+        moved column cleared. A column at domain level has no ancestor below Root and
+        its rows are discarded, as in the standard condense.'''
+        low = set(low_columns)
+        novel_index = {column.key: i for i, column in enumerate(columns) if column.kind == 'novel'}
+
+        def target_of(j):
+            ranks = columns[j].key.split(';')
+            for depth in range(len(ranks) - 1, 0, -1):
+                ancestor = ';'.join(ranks[:depth])
+                existing = novel_index.get(ancestor)
+                if existing is None:
+                    existing = len(columns)
+                    columns.append(_Column('novel', ancestor, ancestor))
+                    novel_index[ancestor] = existing
+                    return existing
+                # An ancestor that is low now, or was moved in an earlier round, is
+                # passed over: its own coverage is going (or went) further up.
+                if existing not in low and existing not in moved_columns:
+                    return existing
+            return None  # a domain-level column: nothing below Root to move to
+
+        remap = {}
+        num_discarded = 0
+        # Shallowest first, so the target of every column exists before deeper columns
+        # look for theirs. Sorting by index as well keeps column creation order, and so
+        # the solution, reproducible.
+        for j in sorted(low, key=lambda c: (len(columns[c].key.split(';')), c)):
+            target = target_of(j)
+            remap[j] = target
+            moved_columns.add(j)
+            if target is None:
+                num_discarded += 1
+            else:
+                unique_markers.setdefault(target, set()).update(unique_markers.get(j, ()))
+                observed_markers.setdefault(target, set()).update(observed_markers.get(j, ()))
+                coverage = unique_marker_coverage.setdefault(target, {})
+                for marker, value in unique_marker_coverage.get(j, {}).items():
+                    coverage[marker] = coverage.get(marker, 0.0) + value
+            unique_markers.pop(j, None)
+            observed_markers.pop(j, None)
+            unique_marker_coverage.pop(j, None)
+
+        # Remap the rows, merging those that become identical as _rollup_novel_columns
+        # does, so each marker's clade-level coverage stays additive. A row left with
+        # no column (its only columns were discarded at domain level) is dropped.
+        merged = {}
+        for cols, coverage, marker in singlem_rows:
+            new_cols = frozenset(remap.get(c, c) for c in cols) - {None}
+            if len(new_cols) == 0:
+                continue
+            key = (marker, new_cols)
+            merged[key] = merged.get(key, 0.0) + coverage
+        rows = [(sorted(cols), coverage, marker) for (marker, cols), coverage in merged.items()]
+
+        # A rolled-up placement that was moved hands its coherence ceiling on to its
+        # target, recomputed over the rows the target now carries.
+        placements = set()
+        for placement in rollup_per_marker:
+            while placement in remap:
+                placement = remap[placement]
+                if placement is None:
+                    break
+            if placement is not None:
+                placements.add(placement)
+        new_rollup_per_marker = {}
+        for placement in placements:
+            per_marker = {}
+            for cols, coverage, marker in rows:
+                if placement in cols:
+                    per_marker[marker] = per_marker.get(marker, 0.0) + coverage
+            if per_marker:
+                new_rollup_per_marker[placement] = list(per_marker.values())
+        return rows, new_rollup_per_marker, num_discarded
+
     def _column_marker_centres(self, columns, unique_marker_coverage, num_columns, min_markers):
         '''For each species column, the median coverage of the markers that resolve to
         it and nothing else -- the ceiling the coherence term holds it to. np.inf (no
@@ -982,3 +1143,115 @@ class _Column:
         self.kind = kind          # 'species' or 'novel'
         self.taxonomy = taxonomy  # original taxonomy string (for tree building)
         self.key = key            # canonical species/clade key
+
+
+class _MarkerAllocationQP:
+    '''One sparse quadratic program for a fixed set of marker rows and bounds.
+
+    Variables, in order, are free global coverages, per-row allocations for
+    repeated marker-column pairs, excesses above soft ceilings, and signed
+    marker residuals. Explicit residual variables keep the quadratic cost
+    diagonal even for rows with thousands of candidate species.
+    '''
+
+    def __init__(self, rows, free, fixed, quadratic, linear, centres, coherence_weight,
+                 novel_budget_groups, novel_budget_weight):
+        import osqp
+        from scipy import sparse
+
+        self.n_free = len(free)
+        self.observed = np.array([coverage for _, coverage, _ in rows], dtype=float)
+        target = self.observed.copy()
+        index = {c: j for j, c in enumerate(free)}
+        costs = list(quadratic[free])
+        row_indices, col_indices, coefficients = [], [], []
+        lower, upper = [], []
+
+        def variable(cost):
+            costs.append(cost)
+            return len(costs) - 1
+
+        def constrain(terms, lo, hi):
+            for j, coefficient in terms:
+                row_indices.append(len(lower))
+                col_indices.append(j)
+                coefficients.append(coefficient)
+            lower.append(lo)
+            upper.append(hi)
+
+        # A marker can have several distinct rows containing the same
+        # candidate, e.g. {G} and {G, S1} after an orphan settles on G.
+        # Keep their evidence separate and spend G only once on this marker.
+        uses = {}
+        for r, (cols, _, marker) in enumerate(rows):
+            for c in cols:
+                if c in index or fixed[c] > 0:
+                    uses.setdefault((marker, c), []).append(r)
+
+        predictions = [[] for _ in rows]
+        for (_, c), eligible in uses.items():
+            if len(eligible) == 1:
+                r = eligible[0]
+                if c in index:
+                    predictions[r].append((index[c], 1.0))
+                else:
+                    target[r] -= fixed[c]
+                continue
+
+            # sum(x_r) = a_c for a free column, or the exact pinned value.
+            allocations = []
+            for r in eligible:
+                term = (variable(0.0), 1.0)
+                predictions[r].append(term)
+                allocations.append(term)
+            if c in index:
+                allocations.append((index[c], -1.0))
+                constrain(allocations, 0.0, 0.0)
+            else:
+                constrain(allocations, fixed[c], fixed[c])
+
+        logging.debug("Joint fit has %d free columns and %d allocation variables",
+                      self.n_free, len(costs) - self.n_free)
+
+        # For each soft ceiling, minimise weight * excess^2 subject to
+        # excess >= coverage - ceiling and excess >= 0. All these terms,
+        # including the domain budgets, apply to global abundances only.
+        for c, j in index.items():
+            if np.isfinite(centres[c]):
+                constrain([(j, 1.0), (variable(coherence_weight), -1.0)], -np.inf, centres[c])
+        for cols, budget in novel_budget_groups:
+            terms = [(index[c], 1.0) for c in cols if c in index]
+            terms.append((variable(novel_budget_weight), -1.0))
+            constrain(terms, -np.inf, budget)
+
+        for j in range(len(costs)):
+            constrain([(j, 1.0)], 0.0, np.inf)
+        self.residual_start = len(costs)
+        for r, terms in enumerate(predictions):
+            terms.append((variable(1.0), 1.0))
+            constrain(terms, target[r], target[r])
+
+        constraints = sparse.csc_matrix(
+            (coefficients, (row_indices, col_indices)), shape=(len(lower), len(costs)))
+        # OSQP minimises 1/2 x' P x + q' x. All residuals start at unit
+        # weight and occupy the last entries of the sparse diagonal.
+        self.diagonal = sparse.diags(2.0 * np.asarray(costs), format='csc')
+        self.linear = np.zeros(len(costs))
+        self.linear[:self.n_free] = linear[free]
+        self.model = osqp.OSQP()
+        self.model.setup(P=self.diagonal, q=self.linear, A=constraints,
+                         l=np.asarray(lower), u=np.asarray(upper),
+                         eps_abs=2e-6, eps_rel=1e-7, max_iter=20000, verbose=False)
+
+    def update(self, linear, weights):
+        '''Reuse the constraints and warm-start the next IRLS fit.'''
+        self.linear[:self.n_free] = linear
+        if weights is not None:
+            self.diagonal.data[-len(weights):] = 2.0 * weights
+        self.model.update(q=self.linear, Px=self.diagonal.data)
+
+    def solve(self):
+        result = self.model.solve(raise_error=False)
+        if result.info.status != 'solved':
+            raise RuntimeError("Joint marker allocation failed: {}".format(result.info.status))
+        return np.maximum(result.x[:self.n_free], 0.0), result.x[self.residual_start:]

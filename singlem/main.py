@@ -34,6 +34,7 @@ from singlem.condense import DEFAULT_TRIM_PERCENT as CONDENSE_DEFAULT_TRIM_PERCE
 from singlem.prefilter_pad import DEFAULT_FLANK_LENGTH
 
 DEFAULT_WINDOW_SIZE = 60
+LONG_READ_DETECTION_NUM_SEQUENCES = 5
 SPECIES_LEVEL_AVERAGE_IDENTITY = float(DEFAULT_WINDOW_SIZE - SearchPipe.DEFAULT_MAX_SPECIES_DIVERGENCE) / DEFAULT_WINDOW_SIZE
 
 
@@ -74,7 +75,11 @@ def add_common_pipe_arguments(argument_group, extra_args=False, weebill=True):
         sequence_input_group.add_argument('-1','--forward','--reads','--sequences',
                                     nargs='+',
                                     metavar='sequence_file',
-                                    help='nucleotide read sequence(s) (forward or unpaired) to be searched. Can be FASTA or FASTQ format, GZIP-compressed or not, short or long (but Nanopore >=10.4.1 or PacBio HiFi reads recommended).')
+                                    help='nucleotide read sequence(s) (forward or unpaired) to be searched. Can be FASTA or FASTQ format, GZIP-compressed or not. Intended for short reads e.g. Illumina; use --long-reads for long reads. If no --reverse is given and the reads appear long (mean length >%i bp among the first %i reads of any file), they are treated as if given with --long-reads, with a warning.' % (SearchPipe.LONG_READ_LENGTH_THRESHOLD, LONG_READ_DETECTION_NUM_SEQUENCES))
+        sequence_input_group.add_argument('--long-reads',
+                                    nargs='+',
+                                    metavar='sequence_file',
+                                    help='long nucleotide read sequence(s) to be searched e.g. from Nanopore (>=10.4.1 recommended) or PacBio HiFi. As for --forward, except that DIAMOND is run in frameshift mode during both the prefilter and taxonomy assignment, so that reads carrying insertions or deletions are still found and their frameshifts can be repaired. Frameshift mode is slower, so it is not used for short reads given with --forward. Can be FASTA or FASTQ format, GZIP-compressed or not.')
         argument_group.add_argument('-2', '--reverse',
                                     nargs='+',
                                     metavar='sequence_file',
@@ -96,7 +101,7 @@ def add_common_pipe_arguments(argument_group, extra_args=False, weebill=True):
         sequence_input_group.add_argument('--sra-files',
                 nargs='+',
                 metavar='sra_file',
-                help='"sra" format files (usually from NCBI SRA) to be searched')
+                help='"sra" format files (usually from NCBI SRA) to be searched. Treated as long reads if they are unpaired and the mean length of the first %i reads of any file is >%i bp.' % (LONG_READ_DETECTION_NUM_SEQUENCES, SearchPipe.LONG_READ_LENGTH_THRESHOLD))
     argument_group.add_argument('-p', '--taxonomic-profile', metavar='FILE', help="output a 'condensed' taxonomic profile for each sample based on the OTU table.{} Taxonomic profiles output can be further converted to other formats using singlem summarise.".format(
         " When the metapackage bundles a weebill database and the input is reads, this is a joint SingleM + weebill profile." if weebill else ""))
     argument_group.add_argument('--taxonomic-profile-krona', metavar='FILE', help="output a 'condensed' taxonomic profile for each sample based on the OTU table")
@@ -149,7 +154,7 @@ def add_less_common_pipe_arguments(argument_group, extra_args=False):
     argument_group.add_argument('--singlem-packages', nargs='+', help='SingleM packages to use [default: use the set from the default metapackage]')
     argument_group.add_argument('--assignment-singlem-db', '--assignment_singlem_db', help='Use this SingleM DB when assigning taxonomy [default: not set, use the default]')
     argument_group.add_argument('--diamond-taxonomy-assignment-performance-parameters',
-                                help='Performance-type arguments to use when calling \'diamond blastx\' during the taxonomy assignment step. [default: use setting defined in metapackage when set, otherwise use \'%s\']' % SearchPipe.DEFAULT_DIAMOND_ASSIGN_TAXONOMY_PERFORMANCE_PARAMETERS,
+                                help='Performance-type arguments to use when calling \'diamond blastx\' during the taxonomy assignment step. [default: use setting defined in metapackage when set, otherwise use \'%s\', followed by \'%s\' in either case]' % (SearchPipe.DEFAULT_DIAMOND_ASSIGN_TAXONOMY_PERFORMANCE_PARAMETERS, SearchPipe.DIAMOND_ASSIGN_TAXONOMY_BLOCK_SIZE_PARAMETERS),
                                 default=None)
     argument_group.add_argument('--evalue',
                                 help='HMMSEARCH e-value cutoff to use for sequence gathering [default: %s]' % SearchPipe.DEFAULT_HMMSEARCH_EVALUE, default=SearchPipe.DEFAULT_HMMSEARCH_EVALUE)
@@ -215,7 +220,7 @@ def add_less_common_pipe_arguments(argument_group, extra_args=False):
         argument_group.add_argument('--sleep-after-mkfifo', type=int,
                                     help='Sleep for this many seconds after running os.mkfifo [default: None]')
         argument_group.add_argument('--no-repair-frameshifts', action='store_true',
-                                    help='Do not use the frameshifts DIAMOND reports during the prefilter to restore the reading frame of each read before it is aligned to the HMM. By default, frameshifts are repaired so that reads carrying single base insertions or deletions still yield a window; this is particularly helpful for long reads from error-prone technologies e.g. Nanopore. [default: not set, i.e. repair frameshifts]',
+                                    help='Do not use the frameshifts DIAMOND reports during the prefilter to restore the reading frame of each read before it is aligned to the HMM. By default, frameshifts are repaired when DIAMOND is run in frameshift mode (i.e. for --long-reads and genome input) so that reads carrying single base insertions or deletions still yield a window; this is particularly helpful for long reads from error-prone technologies e.g. Nanopore. Frameshifts are never repaired in short reads. [default: not set, i.e. repair frameshifts in long reads]',
                                     default=False)
         argument_group.add_argument('--max-frameshift-repair-divergence', type=int, metavar='INT',
                                     help='When a repaired deletion leaves a base whose identity is unknown, take that base from the most abundant window within this many mismatches. [default: %i]' % pipe.DEFAULT_MAX_FRAMESHIFT_REPAIR_DIVERGENCE,
@@ -223,6 +228,57 @@ def add_less_common_pipe_arguments(argument_group, extra_args=False):
         argument_group.add_argument('--context-window', type=int, metavar='bp',
                                     help='When using the DIAMOND prefilter, retain this many bases of context on each side of the aligned region when recording full_qseqs in the OTU table instead of the entire read. [default: keep the full read]. The read_name is also modified to record this information.',
                                     default=None)
+
+def resolve_long_reads(args):
+    '''Work out whether pipe should run DIAMOND in frameshift (long read) mode,
+    setting args.use_long_read_mode, and moving --long-reads input into
+    args.forward. Reads given with -1/--forward but without -2/--reverse that
+    look long are switched to long read mode with a warning, as are SRA files
+    of unpaired reads that look long.'''
+    if args.long_reads:
+        if args.reverse:
+            raise Exception("--reverse cannot be used with --long-reads")
+        args.forward = args.long_reads
+        args.use_long_read_mode = True
+    elif args.genome_fasta_files:
+        # Genomes have always been searched in frameshift mode.
+        args.use_long_read_mode = True
+    else:
+        args.use_long_read_mode = False
+        if args.sra_files:
+            # Long read runs have one (biological) read per spot, whereas paired
+            # end runs, which are extracted as interleaved pairs, have two.
+            from singlem.utils import first_sra_spot_read_lengths
+            for path in args.sra_files:
+                spots = first_sra_spot_read_lengths(path, LONG_READ_DETECTION_NUM_SEQUENCES)
+                if spots is None:
+                    continue
+                if any(len(spot) > 1 for spot in spots):
+                    continue
+                lengths = [spot[0] for spot in spots if len(spot) == 1]
+                if lengths:
+                    mean_length = sum(lengths) / len(lengths)
+                    if mean_length > SearchPipe.LONG_READ_LENGTH_THRESHOLD:
+                        logging.warning(
+                            "The first {} reads of {} have a mean length of {:.0f} bp, so treating "
+                            "the input as long reads i.e. running DIAMOND in frameshift mode.".format(
+                                len(lengths), path, mean_length))
+                        args.use_long_read_mode = True
+                        break
+        if args.forward and not args.reverse:
+            from singlem.utils import first_sequence_lengths
+            for path in args.forward:
+                lengths = first_sequence_lengths(path, LONG_READ_DETECTION_NUM_SEQUENCES)
+                if lengths:
+                    mean_length = sum(lengths) / len(lengths)
+                    if mean_length > SearchPipe.LONG_READ_LENGTH_THRESHOLD:
+                        logging.warning(
+                            "The first {} reads of {} have a mean length of {:.0f} bp, so treating "
+                            "the input as long reads i.e. as if it was given with --long-reads "
+                            "rather than --forward. Use --long-reads to avoid this warning.".format(
+                                len(lengths), path, mean_length))
+                        args.use_long_read_mode = True
+                        break
 
 def validate_pipe_args(args, subparser='pipe'):
     if not args.otu_table and not args.archive_otu_table and not args.taxonomic_profile and not args.taxonomic_profile_krona:
@@ -236,12 +292,14 @@ def validate_pipe_args(args, subparser='pipe'):
     if subparser == 'pipe':
         if args.context_window is not None and args.context_window < 0:
             raise Exception("--context-window must be a non-negative integer")
-        if not args.no_repair_frameshifts and args.no_diamond_prefilter:
+        resolve_long_reads(args)
+        repairing_frameshifts = args.use_long_read_mode and not args.no_repair_frameshifts
+        if repairing_frameshifts and args.no_diamond_prefilter:
             raise Exception(
                 "Frameshift repair requires the DIAMOND prefilter, because the "
                 "frameshifts it repairs are the ones DIAMOND reports there. Use "
                 "--no-repair-frameshifts to disable frameshift repair.")
-        if not args.no_repair_frameshifts and args.hmmsearch_package_assignment:
+        if repairing_frameshifts and args.hmmsearch_package_assignment:
             raise Exception(
                 "Frameshift repair is currently only compatible with DIAMOND "
                 "package assignment. Use --no-repair-frameshifts to disable "
@@ -294,25 +352,42 @@ def add_condense_arguments(parser, weebill=True):
         help='Set taxons with less coverage to coverage=0. [default: {}]'.format(current_default), default=current_default, type=float)
     current_default = CONDENSE_DEFAULT_TRIM_PERCENT
     optional_condense_arguments.add_argument('--trim-percent', type=float, default=current_default, help="percentage of markers to be trimmed for each taxonomy [default: {}]".format(current_default))
+    optional_condense_arguments.add_argument('--allow-eff-cov', action='store_true',
+        help="allow an uncorrected Eff_cov column when --weebill-profile lacks True_cov. Prefer a profile generated with weebill -u.")
     if weebill:
         optional_condense_arguments.add_argument('--weebill-profile', metavar='filename',
-            help="pre-annotated weebill profile TSV (GTDB taxonomy + Eff_cov or True_cov columns). Species weebill detected but SingleM missed are injected into the profile. Running weebill with -u (--estimate-unknown), which reports True_cov, is recommended: its coverages are then already in SingleM's units and no alpha calibration is needed.")
-        optional_condense_arguments.add_argument('--alpha', type=float,
-            help="scale factor converting weebill effective coverage to SingleM coverage units when injecting weebill-only species. [default: 1 for a True_cov (weebill -u) profile, which needs no calibration; otherwise fit per sample by regression, or 1 when fewer than 3 species are detected by both tools at >= 10x SingleM coverage]")
-        optional_condense_arguments.add_argument('--joint', action='store_true',
-            help="jointly profile SingleM and weebill with an NNLS deconvolution instead of the default EM-based condense. Requires --weebill-profile.")
+            help="annotated weebill profile TSV with GTDB taxonomy and True_cov (weebill -u). Enables joint profiling with the same defaults as pipe.")
+        scale = optional_condense_arguments.add_mutually_exclusive_group()
+        scale.add_argument('--alpha', type=float,
+            help="scale factor for weebill coverage. Joint mode divides by alpha [default: 1, as in pipe with weebill -u]. Standard injection multiplies by alpha [default: 1 for True_cov, fitted for Eff_cov].")
+        scale.add_argument('--fit-alpha', action='store_true',
+            help="estimate the scale from each sample. For uncorrected profiles, also pass --allow-eff-cov.")
+
+        # Leave omitted switches unset so Condenser can apply pipe's defaults
+        # only where appropriate (in particular, only with a weebill profile).
+        def joint_switch(option, enable_help, disable_help):
+            group = optional_condense_arguments.add_mutually_exclusive_group()
+            group.add_argument('--' + option, action='store_true', default=None, help=enable_help)
+            group.add_argument('--no-' + option, dest=option.replace('-', '_'), action='store_false',
+                               default=None, help=disable_help)
+
+        joint_switch('joint',
+            "jointly fit SingleM and weebill, allocating coverage once per marker [default with --weebill-profile].",
+            "use standard EM condense and inject any weebill-only species.")
         optional_condense_arguments.add_argument('--joint-l1-penalty', type=float, default=1.0,
             help="[--joint] L1 sparsity penalty (controls pruning of low-coverage taxa) [default: 1.0]")
         optional_condense_arguments.add_argument('--joint-absence-weight', type=float, default=100.0,
             help="[--joint] weight suppressing species in the DB that weebill did not report [default: 100.0]")
         optional_condense_arguments.add_argument('--joint-min-markers', type=int, default=3,
             help="[--joint] minimum number of uniquely-assigned markers required for a taxon that weebill did not detect; taxa below this are set to zero coverage [default: 3]")
-        optional_condense_arguments.add_argument('--joint-pin-weebill-species', action='store_true',
-            help="[--joint] take species-level assignments from weebill alone: each weebill-detected species is fixed at its own coverage and every other database species is fixed to zero, leaving SingleM's markers to determine only the novel (higher-rank) coverage. Requires a well-calibrated alpha, so use a weebill -u profile or pass --alpha [default: off]")
-        optional_condense_arguments.add_argument('--joint-novel-budget', action='store_true',
-            help="[--joint] cap each domain's total novel coverage at what its markers imply is present but weebill did not account for, estimated as the trimmed mean of per-marker coverage over the domain's full marker complement. Suppresses novel lineages fabricated in communities that are already fully explained by weebill's species [default: off]")
+        joint_switch('joint-pin-weebill-species',
+            "[--joint] fix species to their scaled weebill coverages and unreported species to zero [default: on].",
+            "[--joint] fit species coverages using both marker and weebill evidence.")
+        joint_switch('joint-novel-budget',
+            "[--joint] cap novel coverage by the domain marker estimate less weebill species coverage [default: on].",
+            "[--joint] omit the domain-wide novel coverage ceiling.")
         optional_condense_arguments.add_argument('--joint-adaptive-weebill-weight', action='store_true',
-            help="[--joint] scale each species' deference to weebill by how well its own SingleM markers corroborate weebill's coverage: species whose markers agree with weebill are trusted more (better on known species), while those that disagree keep the base weight (protecting novel strains) [default: off]")
+            help="[--no-joint-pin-weebill-species] scale each species' deference to weebill by how well its own SingleM markers corroborate weebill's coverage: species whose markers agree with weebill are trusted more (better on known species), while those that disagree keep the base weight (protecting novel strains) [default: off]")
 
 def generate_streaming_otu_table_from_args(args,
     input_prefix=False, query_prefix=False, archive_only=False, min_archive_otu_table_version=None):
@@ -658,6 +733,7 @@ def main():
     renew_input_tables.add_argument('--input-archive-otu-table', help="Renew this table")
     renew_input_tables.add_argument('--input-zipped-gzip-archive-otu-table', help="Archive OTU table stored as a gzip file inside a zip file. Provide as ZIP_PATH:MEMBER_PATH")
     renew_input_args.add_argument('--ignore-missing-singlem-packages', help="Ignore OTUs which have been assigned to packages not in the metapackage being used for renewal [default: croak]", action='store_true')
+    renew_input_args.add_argument('--long-reads', action='store_true', help="The OTU table was generated from long reads (e.g. with 'pipe --long-reads'), so run DIAMOND in frameshift mode during taxonomy assignment. [default: not set, but enabled with a warning when the reads in the table have a mean length >%i bp]" % SearchPipe.LONG_READ_LENGTH_THRESHOLD)
     renew_input_args.add_argument('--input-weebill-sketch', metavar='PATH', help="A read sketch saved by 'pipe --output-weebill-sketch'. When the metapackage bundles a weebill database, this is profiled and integrated into the taxonomic profile, so renew does not need the raw reads.")
     renew_common = renew_parser.add_argument_group("Common arguments in shared with 'pipe'")
     add_common_pipe_arguments(renew_common)
@@ -880,6 +956,7 @@ def main():
             min_taxon_coverage = get_min_taxon_coverage(args),
             max_species_divergence = args.max_species_divergence,
             context_window = args.context_window,
+            long_reads = args.use_long_read_mode,
             repair_frameshifts = not args.no_repair_frameshifts,
             max_frameshift_repair_divergence = args.max_frameshift_repair_divergence,
             no_weebill = args.no_weebill,
@@ -913,6 +990,7 @@ def main():
             translation_table = args.translation_table,
             max_species_divergence = args.max_species_divergence,
             input_weebill_sketch = args.input_weebill_sketch,
+            long_reads = args.long_reads,
             )
 
     elif args.subparser_name == 'summarise':
@@ -1467,7 +1545,9 @@ def main():
             min_taxon_coverage = args.min_taxon_coverage,
             output_after_em_otu_table = args.output_after_em_otu_table,
             weebill_profile = args.weebill_profile,
+            allow_eff_cov = args.allow_eff_cov,
             alpha = args.alpha,
+            fit_alpha = args.fit_alpha,
             joint = args.joint,
             joint_l1_penalty = args.joint_l1_penalty,
             joint_absence_weight = args.joint_absence_weight,

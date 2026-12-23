@@ -53,6 +53,55 @@ class Tests(unittest.TestCase):
             species_to_coverage
         )
 
+    class _MinCoverageOtu:
+        '''Just enough of an OTU for _condense_domain_to_species.'''
+        def __init__(self, taxonomy, coverage):
+            self.marker = 'g1'
+            self.coverage = coverage
+            self.taxonomy = taxonomy
+
+        def taxonomy_array(self):
+            return ['Root'] + self.taxonomy.split('; ')
+
+    def _condense_single_marker(self, otus, min_taxon_coverage):
+        condenser = Condenser()
+        condenser._is_targeted_by_marker = lambda *args: True
+        profile = condenser._condense_domain_to_species(
+            'sample1', otus, {'g1': None}, {'Bacteria': ['g1']}, 0, min_taxon_coverage)
+        return {'; '.join(node.get_taxonomy()[1:]): round(node.coverage, 6)
+                for node in profile.tree if node.word != 'Root'}
+
+    def test_min_taxon_coverage_does_not_double_count_descendants(self):
+        # Filled coverages: order 1.3, family 0.3, genus 0.2, species 0.2. The
+        # family's total (0.3) is below the 0.35 cutoff, so all of its coverage
+        # moves up to the order. Counting the species once in the genus's filled
+        # coverage and again on its own would test the family as 0.5 and keep it.
+        order = 'd__Bacteria; p__P; c__C; o__O'
+        family = order + '; f__F'
+        species = family + '; g__G; s__G sp1'
+        coverages = self._condense_single_marker([
+            self._MinCoverageOtu(order, 1.0),
+            self._MinCoverageOtu(family, 0.1),
+            self._MinCoverageOtu(species, 0.2)], 0.35)
+        self.assertEqual(1.3, coverages[order])
+        self.assertEqual(0, coverages[family])
+        self.assertEqual(0, coverages[family + '; g__G'])
+        self.assertEqual(0, coverages[species])
+
+    def test_min_taxon_coverage_keeps_taxon_whose_total_passes(self):
+        # Family total is 0.4, above the cutoff: the family keeps its own 0.1 and
+        # receives the species' 0.3 (the genus has no coverage of its own).
+        order = 'd__Bacteria; p__P; c__C; o__O'
+        family = order + '; f__F'
+        species = family + '; g__G; s__G sp1'
+        coverages = self._condense_single_marker([
+            self._MinCoverageOtu(order, 1.0),
+            self._MinCoverageOtu(family, 0.1),
+            self._MinCoverageOtu(species, 0.3)], 0.35)
+        self.assertEqual(1.0, coverages[order])
+        self.assertEqual(0.4, coverages[family])
+        self.assertEqual(0, coverages[species])
+
     def test_apply_expectation_maximization_core_split1(self):
         otus = ArchiveOtuTable()
         otus.fields = ArchiveOtuTable.FIELDS_VERSION4
@@ -409,8 +458,8 @@ class Tests(unittest.TestCase):
                 Condenser().condense(
                     input_streaming_otu_table=collection, output_otu_table=profile, krona=None,
                     metapackage=metapackage,
-                    weebill_profile=os.path.join(path_to_data, 'small_weebill_profile.tsv'),
-                    **(DEFAULT_JOINT_CONDENSE_ARGUMENTS if joint else {}))
+                    weebill_profile=os.path.join(path_to_data, 'small_weebill_profile_true_cov.tsv'),
+                    **(DEFAULT_JOINT_CONDENSE_ARGUMENTS if joint else {'joint': False}))
                 with open(profile) as f:
                     rows = [line.rstrip('\n').split('\t') for line in f][1:]
                 self.assertIn(
@@ -425,6 +474,68 @@ class Tests(unittest.TestCase):
             os.path.join(path_to_data, 'small_weebill_profile_true_cov.tsv')))
         self.assertFalse(WeebillProfile.is_unknown_corrected(
             os.path.join(path_to_data, 'small_weebill_profile.tsv')))
+
+    def test_condense_rejects_eff_cov_before_opening_outputs(self):
+        from unittest.mock import Mock
+        from singlem.otu_table_collection import StreamingOtuTableCollection
+
+        with tempfile.TemporaryDirectory() as td:
+            profile = os.path.join(td, 'profile.tsv')
+            for options in ({}, {'joint': False}, {'alpha': 1.0}, {'fit_alpha': True},
+                            {'viral_mode': True, 'weebill_residual': True}):
+                with self.subTest(options=options):
+                    with self.assertRaisesRegex(ValueError, 'True_cov.*--allow-eff-cov'):
+                        Condenser().condense(
+                            metapackage=Mock(version=7), output_otu_table=profile, krona=None,
+                            input_streaming_otu_table=StreamingOtuTableCollection(),
+                            weebill_profile=os.path.join(path_to_data, 'small_weebill_profile.tsv'),
+                            **options)
+                    self.assertFalse(os.path.exists(profile))
+
+    def test_condense_weebill_defaults_match_pipe(self):
+        import argparse
+        from unittest.mock import MagicMock, patch
+        from singlem.condense import DEFAULT_JOINT_CONDENSE_ARGUMENTS
+        from singlem.condense_joint import JointDeconvolver
+        from singlem.main import add_condense_arguments
+        from singlem.otu_table_collection import StreamingOtuTableCollection
+
+        parser = argparse.ArgumentParser()
+        add_condense_arguments(parser)
+        metapackage = MagicMock(singlem_packages=[])
+
+        # A weebill-only sample exercises the normal profile reader and
+        # dispatch without needing a metapackage on disk.
+        def solver_arguments(filename, *flags):
+            args = parser.parse_args(flags)
+            with patch.object(JointDeconvolver, 'solve', wraps=JointDeconvolver().solve) as solve:
+                list(Condenser()._condense_to_otu_table(
+                    metapackage, input_streaming_otu_table=StreamingOtuTableCollection(),
+                    weebill_profile=os.path.join(path_to_data, filename),
+                    allow_eff_cov=args.allow_eff_cov,
+                    joint=args.joint, alpha=args.alpha, fit_alpha=args.fit_alpha,
+                    joint_pin_weebill_species=args.joint_pin_weebill_species,
+                    joint_novel_budget=args.joint_novel_budget))
+                solve.assert_called_once()
+                return solve.call_args[1]
+
+        for filename, overrides in [('small_weebill_profile.tsv', ['--allow-eff-cov']),
+                                    ('small_weebill_profile_true_cov.tsv', [])]:
+            for flags in ([], ['--joint']):
+                with self.subTest(filename=filename, flags=flags):
+                    settings = solver_arguments(filename, *overrides, *flags)
+                    self.assertEqual(DEFAULT_JOINT_CONDENSE_ARGUMENTS['alpha'], settings['alpha'])
+                    self.assertEqual(DEFAULT_JOINT_CONDENSE_ARGUMENTS['joint_pin_weebill_species'],
+                                     settings['pin_weebill_species'])
+                    self.assertEqual(DEFAULT_JOINT_CONDENSE_ARGUMENTS['joint_novel_budget'],
+                                     settings['domain_coverage_estimates'] is not None)
+
+        settings = solver_arguments('small_weebill_profile.tsv', '--allow-eff-cov', '--fit-alpha',
+                                    '--no-joint-pin-weebill-species', '--no-joint-novel-budget')
+        self.assertIsNone(settings['alpha'])
+        self.assertFalse(settings['pin_weebill_species'])
+        self.assertIsNone(settings['domain_coverage_estimates'])
+        self.assertEqual(2.0, solver_arguments('small_weebill_profile_true_cov.tsv', '--alpha', '2')['alpha'])
 
     # ---- Joint NNLS deconvolution (--joint) ----
 
@@ -660,6 +771,188 @@ class Tests(unittest.TestCase):
         self.assertEqual(0.0, deconv.coverage_by_key[_canonical_species_key(self.JOINT_GENUS)])
         self.assertEqual(0.0, self._coverage_of(profile, 'g__G'))
 
+    JOINT_FAMILY = 'd__Bacteria;p__P;c__C;o__O;f__F'
+    JOINT_ORDER = 'd__Bacteria;p__P;c__C;o__O'
+
+    def _joint_otus_by_marker(self, rows):
+        '''rows: list of (marker, coverage, equal_best_list). Returns an ArchiveOtuTable.'''
+        otus = ArchiveOtuTable()
+        otus.fields = ArchiveOtuTable.FIELDS_VERSION4
+        otus.data = []
+        for i, (marker, coverage, equal_best) in enumerate(rows):
+            otus.data.append(
+                [marker, 'sample1', 'seq{}'.format(i), 1, coverage, '', '', '', '', '', equal_best,
+                 QUERY_BASED_ASSIGNMENT_METHOD])
+        return otus
+
+    def _joint_pinned_s1_profile(self, rows, domain_coverage):
+        """Fit the toy community with S1 pinned at 5x and no L1 shrinkage."""
+        from singlem.condense_joint import JointDeconvolver
+        hits = {_canonical_species_key(self.JOINT_SP1): WeebillHit(self.JOINT_SP1, 5.0)}
+        return JointDeconvolver().solve(
+            'sample1', self._joint_otus_by_marker(rows), hits, alpha=1.0,
+            pin_weebill_species=True, l1_penalty=0.0,
+            domain_marker_counts={'Bacteria': len({marker for marker, _, _ in rows})},
+            domain_coverage_estimates={'Bacteria': domain_coverage})
+
+    def test_joint_pinned_species_and_novel_genus_in_one_row(self):
+        # Control for the split observations below. All 15x resolves to G.
+        rows = [(marker, 15.0, [self.JOINT_GENUS]) for marker in ['m1', 'm2', 'm3']]
+        profile = self._joint_pinned_s1_profile(rows, 15.0)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_settling_orphan_preserves_novel_coverage(self):
+        # S2 is unreported, so its 10x settles on G. The other 5x can all
+        # come from S1. Rows {G} and {G, S1} share one 10x supply of G.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 10.0, [self.JOINT_SP2]))
+            rows.append((marker, 5.0, [self.JOINT_GENUS]))
+        profile = self._joint_pinned_s1_profile(rows, 15.0)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S2'))
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_pinned_species_spent_once_per_marker(self):
+        # The first three markers resolve F, G and S1 separately. On the
+        # others S1 is a candidate in both rows, but its 5x belongs in G.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 10.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 5.0, [self.JOINT_GENUS]))
+            rows.append((marker, 5.0, [self.JOINT_SP1]))
+        for marker in ['m4', 'm5', 'm6']:
+            rows.append((marker, 10.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 10.0, [self.JOINT_GENUS]))
+        profile = self._joint_pinned_s1_profile(rows, 20.0)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 'g__G'), places=3)
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'f__F'), places=3)
+
+    def test_joint_unpinned_species_can_split_across_rows(self):
+        from singlem.condense_joint import JointDeconvolver
+        # F and G have independent 10x and 5x anchors. On the other markers
+        # a fit needs 2x of S1 in F and 3x in G, with one global 5x species.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 10.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 5.0, [self.JOINT_GENUS]))
+            rows.append((marker, 5.0, [self.JOINT_SP1]))
+        for marker in ['m4', 'm5', 'm6']:
+            rows.append((marker, 12.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 8.0, [self.JOINT_GENUS]))
+        hits = {_canonical_species_key(self.JOINT_SP1): WeebillHit(self.JOINT_SP1, 2.5)}
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), hits,
+                               l1_penalty=0.0, adaptive_weebill_weight=True)
+        self.assertAlmostEqual(0.5, deconv.fitted_alpha, places=3)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 'g__G'), places=3)
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'f__F'), places=3)
+
+    def test_joint_novel_family_split_across_clade_rows(self):
+        from singlem.condense_joint import JointDeconvolver
+        # The mixed-depth hit is grouped under G but also admits F. Its 9x
+        # consists of 5x G and the remaining 4x of F on this marker.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 10.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 5.0, [self.JOINT_GENUS]))
+        for marker in ['m4', 'm5', 'm6']:
+            rows.append((marker, 6.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 9.0, [self.JOINT_FAMILY, self.JOINT_GENUS]))
+        profile = JointDeconvolver().solve(
+            'sample1', self._joint_otus_by_marker(rows), {}, l1_penalty=0.0)
+        self.assertAlmostEqual(10.0, self._coverage_of(profile, 'f__F'), places=3)
+        self.assertAlmostEqual(5.0, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_moves_low_coverage_genus_up_to_family(self):
+        from singlem.condense_joint import JointDeconvolver
+        # On each of three markers the family is resolved at 2.0x and a genus within it
+        # at 0.2x, below the 0.35x cutoff. The genus' reads move up to the family rather
+        # than being lost from the profile.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 2.0, [self.JOINT_FAMILY]))
+            rows.append((marker, 0.2, [self.JOINT_GENUS]))
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
+        self.assertAlmostEqual(2.2, deconv.coverage_by_key[_canonical_species_key(self.JOINT_FAMILY)], places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 'g__G'))
+        self.assertAlmostEqual(2.2, self._coverage_of(profile, 'f__F'), places=3)
+
+    def test_joint_moves_low_coverage_past_low_ancestor(self):
+        from singlem.condense_joint import JointDeconvolver
+        # Genus (0.2x) and family (0.1x) are both below the cutoff, so both move up to
+        # the order (2.0x), the nearest ancestor that is not.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 2.0, [self.JOINT_ORDER]))
+            rows.append((marker, 0.1, [self.JOINT_FAMILY]))
+            rows.append((marker, 0.2, [self.JOINT_GENUS]))
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
+        self.assertAlmostEqual(2.3, self._coverage_of(profile, 'o__O'), places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 'f__F'))
+        self.assertEqual(0.0, self._coverage_of(profile, 'g__G'))
+
+    def test_joint_moves_low_coverage_species_up_to_genus(self):
+        from singlem.condense_joint import JointDeconvolver
+        # S1 has its own window on each marker, but weebill does not report it, so the
+        # absence row holds it near zero. Its reads move up to the genus.
+        rows = []
+        for marker in ['m1', 'm2', 'm3']:
+            rows.append((marker, 1.0, [self.JOINT_GENUS]))
+            rows.append((marker, 0.3, [self.JOINT_SP1]))
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S1'))
+        self.assertAlmostEqual(1.3, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_low_coverage_domain_is_discarded(self):
+        from singlem.condense_joint import JointDeconvolver
+        # Nothing is above the cutoff, so the coverage moves up to the domain and, there
+        # being nothing below Root to take it, is discarded.
+        rows = [(marker, 0.2, [self.JOINT_GENUS]) for marker in ['m1', 'm2', 'm3']]
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=0, min_singlem_coverage=0.35)
+        self.assertEqual(0.0, sum(node.coverage for node in profile.breadth_first_iter()))
+
+    def test_joint_settles_reads_of_species_below_marker_floor_on_genus(self):
+        from singlem.condense_joint import JointDeconvolver
+        # S2 is uniquely resolved on only two markers, below the floor of three, so it is
+        # fixed to zero. Its reads have no other column, so rather than being lost they
+        # settle on the genus, whose own reads clear the floor.
+        rows = [(marker, 1.0, [self.JOINT_GENUS]) for marker in ['m1', 'm2', 'm3']]
+        rows += [(marker, 0.6, [self.JOINT_SP2]) for marker in ['m1', 'm2']]
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), {}, alpha=1.0,
+                               l1_penalty=0.0, min_markers=3, min_singlem_coverage=0.35)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S2'))
+        # Per marker the genus now reads 1.6, 1.6 and 1.0.
+        self.assertAlmostEqual(1.4, self._coverage_of(profile, 'g__G'), places=3)
+
+    def test_joint_settles_reads_of_species_weebill_did_not_report(self):
+        from singlem.condense_joint import JointDeconvolver
+        # With pinning, S2 (not reported by weebill) is fixed to zero though its own
+        # markers see it at 0.5x. Its reads settle on a novel genus column, created for
+        # them, rather than being lost; S1 stays pinned at weebill's coverage.
+        rows = [(marker, 2.0, [self.JOINT_SP1]) for marker in ['m1', 'm2', 'm3']]
+        rows += [(marker, 0.5, [self.JOINT_SP2]) for marker in ['m1', 'm2', 'm3']]
+        weebill_hits = {_canonical_species_key(self.JOINT_SP1): WeebillHit(self.JOINT_SP1, 2.0)}
+        deconv = JointDeconvolver()
+        profile = deconv.solve('sample1', self._joint_otus_by_marker(rows), weebill_hits, alpha=1.0,
+                               l1_penalty=0.0, min_markers=3, min_singlem_coverage=0.35,
+                               pin_weebill_species=True)
+        self.assertAlmostEqual(2.0, self._coverage_of(profile, 's__S1'), places=3)
+        self.assertEqual(0.0, self._coverage_of(profile, 's__S2'))
+        self.assertAlmostEqual(0.5, self._coverage_of(profile, 'g__G'), places=3)
+
     def test_joint_retains_low_coverage_weebill_species(self):
         from singlem.condense_joint import JointDeconvolver
         otus = self._joint_otus([])
@@ -722,8 +1015,8 @@ class Tests(unittest.TestCase):
                 self.skipTest("Regime 3 input not present ({}); run test/data/condense/regime3/Snakefile first".format(required))
 
         with tempfile.NamedTemporaryFile(suffix='.profile.tsv', mode='w') as profile:
-            extern.run("{} condense --input-archive-otu-table {} --metapackage {} "
-                "--weebill-profile {} -p {}".format(
+            extern.run("{} condense --no-joint --input-archive-otu-table {} --metapackage {} "
+                "--weebill-profile {} --allow-eff-cov -p {}".format(
                     path_to_script, archive, self.REGIME3_METAPACKAGE, weebill, profile.name))
             with open(profile.name) as f:
                 output = f.read()
@@ -745,7 +1038,7 @@ class Tests(unittest.TestCase):
 
         with tempfile.NamedTemporaryFile(suffix='.profile.tsv', mode='w') as profile:
             extern.run("{} condense --joint --input-archive-otu-table {} --metapackage {} "
-                "--weebill-profile {} -p {}".format(
+                "--weebill-profile {} --allow-eff-cov -p {}".format(
                     path_to_script, archive, self.REGIME3_METAPACKAGE, weebill, profile.name))
             with open(profile.name) as f:
                 output = f.read()

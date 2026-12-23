@@ -9,6 +9,8 @@ description: Use SingleM to profile metagenomes and genomes, generate OTU tables
 
 SingleM is a tool for profiling shotgun metagenomes (short- and long-read) by targeting 20 amino acid "window" sequences within single-copy marker genes. It generates GTDB-based taxonomic profiles and is particularly strong at handling novel lineages.
 
+From v2, `singlem pipe` on reads also runs weebill, a k-mer based profiler of known genomes, and combines the two into a single "joint" profile: species in the reference database are quantified mainly from weebill's k-mer coverage, while the marker genes quantify the novel lineages that weebill cannot see.
+
 The primary subcommand for taxonomic profiling is `singlem pipe`.
 
 Skill corresponds to SingleM v[RELEASE_TAG].
@@ -42,6 +44,16 @@ singularity run -B `pwd`:`pwd` singlem_[RELEASE_TAG].sif pipe \
   --sequences `pwd`/my.fastq.gz -p `pwd`/my.profile.csv --threads 4
 ```
 
+### Reference data (`singlem data` / `lyrebird data`)
+```bash
+# Download the metapackage matching the installed SingleM version
+singlem data --output-directory /path/to/db
+
+# Check an existing download is complete and up to date
+singlem data --output-directory /path/to/db --verify-only
+```
+To use the download, either set `SINGLEM_METAPACKAGE_PATH` to the downloaded `.smpkg.zb` directory, or pass `--metapackage` to each command. When `SINGLEM_METAPACKAGE_PATH` is set, `--output-directory` can be omitted. `lyrebird data` works the same way, using `LYREBIRD_METAPACKAGE_PATH`.
+
 ---
 
 ## Core Concepts
@@ -50,6 +62,9 @@ singularity run -B `pwd`:`pwd` singlem_[RELEASE_TAG].sif pipe \
 - **Taxonomic profile** (condensed profile): The final output summarising community composition. Generated from the OTU table via the `condense` algorithm, which uses trimmed means and expectation maximisation across 59 marker genes.
 - **Coverage**: The expected per-base coverage of a genome with that OTU sequence. Derived from `num_hits`. The default minimum coverage to report in a taxonomic profile is 0.35× for reads, 0.1× for genomes.
 - **GTDB taxonomy**: SingleM uses GTDB taxonomy strings (e.g. `Root; d__Bacteria; p__Proteobacteria; ...`).
+- **Metapackage**: The reference data. The default (S7.5.1-R232, metapackage format v7) bundles a weebill database alongside the marker gene packages. Older metapackages without a weebill database still work, but `pipe` then requires `--no-weebill` when outputting a taxonomic profile.
+- **Joint SingleM + weebill profile**: When the metapackage bundles a weebill database and the input is reads (`--forward`/`--reverse`/`--sequences`), `pipe -p` runs weebill on the reads and deconvolves its species coverages together with the marker gene OTUs. Genome input (`--genome-fasta-files` etc.) and `--sra-files` input are profiled from the markers alone. The output format is the same as a marker-only profile.
+- **Frameshift repair**: By default, `pipe` uses the frameshifts DIAMOND reports during the prefilter to repair single base indels in reads before extracting windows. This substantially improves window recovery from error-prone long reads (Nanopore). Disable with `--no-repair-frameshifts`.
 
 ---
 
@@ -66,7 +81,7 @@ SingleM (and its phage-focused sibling Lyrebird) is a suite of subcommands. Most
 | `singlem summarise` | Mechanical transformations of `pipe` results (Krona, species-by-site tables, combining OTU tables, etc.) |
 | `singlem renew` | Re-run taxonomy assignment on an existing archive OTU table against a new metapackage |
 | `singlem supplement` | Add new genomes to a metapackage to create a custom reference |
-| `singlem prokaryotic_fraction` | Estimate the bacterial/archaeal fraction (and average genome size) of a metagenome |
+| `singlem prokaryotic_fraction` | Estimate the bacterial/archaeal fraction (and average genome size) of a metagenome. `microbial_fraction` is a deprecated alias |
 | `singlem appraise` | Assess how much of a metagenome is represented by a set of genomes/assemblies |
 | `lyrebird data` | Download / verify the Lyrebird (phage) reference metapackage |
 | `lyrebird pipe` | Profile dsDNA phages — same interface as `singlem pipe` |
@@ -82,6 +97,10 @@ SingleM (and its phage-focused sibling Lyrebird) is a suite of subcommands. Most
 | `singlem create` | Create a SingleM package from a GraftM package + taxonomy (step 2 of package building) |
 | `singlem regenerate` | Update an existing SingleM package with new sequences/taxonomy |
 | `singlem metapackage` | Create (or `--describe`) a metapackage from individual SingleM packages |
+| `singlem get_tree` | Print the path to the Newick tree file inside each SingleM package |
+| `singlem chainsaw` | Remove tree information and trim unaligned sequences from a SingleM package |
+| `singlem trim_package_hmms` | Trim the width of a package's HMMs to increase speed |
+| `singlem prefilter-pad` | Create a prefilter FASTA with each on-target sequence padded to a fixed length around the window |
 | `lyrebird condense` | `condense` for Lyrebird (non-universal phage markers) |
 | `lyrebird renew` | `renew` for Lyrebird archive OTU tables |
 
@@ -111,11 +130,11 @@ singlem pipe \
 ### Long reads (Nanopore ≥R10.4.1 or PacBio HiFi)
 ```bash
 singlem pipe \
-  --sequences sample_nanopore.fastq.gz \
+  --long-reads sample_nanopore.fastq.gz \
   -p sample.profile.tsv \
   --threads 8
 ```
-> Long reads use the same interface; SingleM auto-detects read length.
+> `--long-reads` runs DIAMOND in frameshift mode, which tolerates the indels in long reads but is slower, so it is not used for short reads given with `-1`/`--sequences`. Long reads given with `-1` and no `-2` are detected (mean length >500 bp in the first 5 reads) and switched to `--long-reads` mode with a warning.
 
 ### Multiple samples — combined in one run
 ```bash
@@ -148,7 +167,26 @@ singlem pipe \
   -p genomes.profile.tsv \
   --threads 16
 ```
-> Genome mode uses different defaults: higher `--min-taxon-coverage` (0.1) and `--min-orf-length` (300 bp).
+> Genome mode uses different defaults: lower `--min-taxon-coverage` (0.1) and longer `--min-orf-length` (300 bp).
+
+### NCBI SRA files
+```bash
+singlem pipe --sra-files SRR1234567.sra -p SRR1234567.profile.tsv --threads 8
+```
+`.sra` files are profiled from the marker genes alone (weebill is not run on them).
+
+### Very large datasets — processing in chunks
+`--read-chunk-size`/`--read-chunk-number` process one chunk of unwrapped FASTA/FASTQ input per run, so chunks can be run as separate jobs. weebill cannot run on a chunk, so pass `--no-weebill`, save archive OTU tables, and combine them afterwards:
+```bash
+# One job per chunk (chunk numbers are 1-based)
+singlem pipe -1 R1.fq.gz -2 R2.fq.gz --read-chunk-size 10000000 --read-chunk-number 1 \
+  --no-weebill --archive-otu-table chunk1.json.gz --threads 8
+
+singlem summarise --input-archive-otu-tables chunk*.json.gz \
+  --collapse-to-sample-name mysample --resolve-ambiguous-windows \
+  --output-archive-otu-table mysample.json.gz
+singlem condense --input-archive-otu-tables mysample.json.gz -p mysample.profile.tsv
+```
 
 ---
 
@@ -206,6 +244,25 @@ singlem renew \
 | `--metapackage` | Path to reference metapackage | default system metapackage |
 | `--min-taxon-coverage` | Min coverage to report in profile | 0.35 (reads), 0.1 (genomes) |
 | `--assignment-method` | Taxonomy assignment algorithm for OTUs | `smafa_naive_then_diamond` |
+| `--no-weebill` | Do not run weebill; the taxonomic profile comes from the marker genes alone. Required for metapackages without a weebill database, and with `--read-chunk-number` | weebill runs on read input if the metapackage bundles a database |
+| `--output-weebill-sketch` | Save weebill's read sketch to this directory, so that `renew --input-weebill-sketch` can produce a joint profile later without the raw reads | not set |
+| `--no-repair-frameshifts` | Do not repair indels in reads using DIAMOND frameshifts | repair frameshifts |
+
+### Less common `pipe` options
+
+| Option | Description |
+|--------|-------------|
+| `--archive-otu-table` | Output an archive OTU table (JSON), needed for `condense`, `renew`, `makedb` and combining chunks |
+| `--output-extras` | Add extra columns to the OTU table, e.g. the names of the reads each OTU came from |
+| `--taxonomic-profile-krona` | Output the taxonomic profile as a Krona HTML chart directly |
+| `--exclude-off-target-hits` | Exclude hits outside each package's target domain |
+| `--min-orf-length` / `--restrict-read-length` / `--translation-table` | Control ORF calling and read length |
+| `--max-species-divergence` | Max window mismatches for species-level assignment [default 2] |
+| `--assignment-method` | `smafa_naive_then_diamond` (default), `diamond`, `diamond_example` (report best hit sequence ID rather than taxonomy, for UniFrac by taxonomy) or `pplacer` (needs a non-standard metapackage; `--output-jplace` writes placements) |
+| `--no-assign-taxonomy` | Do not assign taxonomy to OTUs (faster when only OTU sequences are needed) |
+| `--known-otu-tables` | OTU tables whose sequences have known taxonomy, used before other assignment |
+| `--context-window` | Keep only this many bases of read sequence either side of the hit in archive OTU tables, rather than the whole read (reduces output size for long reads) |
+| `--working-directory` / `--working-directory-dev-shm` | Where temporary files are written |
 | `--genome-fasta-files` | Input genome FASTA(s) | — |
 | `--genome-fasta-directory` / `-d` | Directory of genome FASTAs | — |
 | `--genome-fasta-extension` | Extension for genome FASTAs | `fna` |
@@ -241,13 +298,17 @@ CSV with columns: `gene`, `sample`, `sequence`, `num_hits`, `coverage`, `taxonom
 
 1. **Use raw reads, not quality-trimmed reads.** Quality trimming (e.g. Trimmomatic) can shorten reads below 100 bp, making them unusable. Adapter trimming is fine but unnecessary.
 2. **Do not use assembled contigs as read input.** Use `--genome-fasta-files` for assemblies/MAGs; `--sequences`/`--forward` is for raw reads only.
-3. **Reference data required.** After conda install, run `singlem data` before using `pipe`. Docker images include reference data.
+3. **Reference data required.** After conda install, run `singlem data` before using `pipe`. Docker images include reference data. `singlem data` downloads the metapackage version matching the installed SingleM version; SingleM v2 needs a v7 metapackage (e.g. S7.5.1-R232) for joint profiling.
+4. **weebill must be installed** (>=0.4.0, included in the conda/pixi/Docker installs) when the metapackage bundles a weebill database. If it is not available, or to reproduce marker-only profiles from SingleM <2, pass `--no-weebill`.
+5. **Processing one chunk of a large dataset** with `--read-chunk-size`/`--read-chunk-number` is incompatible with weebill; pass `--no-weebill`. Combine the chunks' archive OTU tables afterwards with `singlem summarise --input-archive-otu-tables chunk*.json.gz --collapse-to-sample-name <sample> --resolve-ambiguous-windows --output-archive-otu-table combined.json.gz`.
 
 ---
 
 ## Downstream Analysis
 
 ### Convert condensed profile to other formats (`singlem summarise`)
+
+`--output-cami-iii-gtdb-profile` converts a profile to the CAMI III GTDB taxonomic profiling format, e.g. for benchmarking with OPAL.
 
 `singlem summarise` transforms the condensed profile into several more analysis-friendly formats.
 
@@ -301,6 +362,46 @@ marine0.1  2.17      2.17           30.18               phylum  Root; d__Bacteri
 ```
 Note: `coverage` here is *unfilled* (not including descendants); `full_coverage` is *filled* (sum of a taxon and all its descendants).
 
+#### Other taxonomic profile outputs
+| Option | Output |
+|--------|--------|
+| `--output-taxonomic-profile` | Concatenate several input profiles into one file |
+| `--output-filled-taxonomic-profile` | Profile where each taxon's coverage includes its descendants' |
+| `--output-taxonomic-level-coverage` | How much coverage was assigned at each taxonomic level, per sample |
+| `--output-cami-iii-gtdb-profile` | CAMI III GTDB format, e.g. for benchmarking with OPAL |
+
+All of these take `--input-taxonomic-profiles` (one or more files).
+
+### Transform and combine OTU tables (`singlem summarise`)
+
+Input is given with `--input-otu-tables`, `--input-archive-otu-tables` (or `--input-otu-tables-list`/`--input-archive-otu-table-list` for a file of paths). Transformations are applied before writing the output. Exactly one output option may be given per `summarise` run.
+
+| Option | Effect |
+|--------|--------|
+| `--output-otu-table` / `--output-archive-otu-table` | Write the combined (and transformed) table |
+| `--cluster` (`--cluster-id`) | Cluster OTU sequences at a given identity [default 58/60 = 96.67%, i.e. 2 mismatches in a 60 bp window, ~species level]. `--clustered-output-otu-table` writes extra information about the clusters |
+| `--taxonomy` | Keep only OTUs assigned to this taxon (or below) |
+| `--rarefied-output-otu-table` (`--number-to-choose`) | Rarefy each gene/sample combination |
+| `--collapse-to-sample-name` | Merge all inputs into one sample (archive input and output). Add `--resolve-ambiguous-windows` when merging chunks |
+| `--collapse-coupled` | Merge forward and reverse read OTU tables (sample names ending in 1 and 2) |
+| `--collapse-paired-with-unpaired-archive-otu-table` | Merge the paired and unpaired parts of an archive OTU table |
+| `--wide-format-otu-table` | OTU-by-sample CSV |
+| `--output-translated-otu-table` | OTU table with window sequences translated to amino acids |
+| `--krona` | Krona chart from the OTU table (rather than from the taxonomic profile) |
+| `--unifrac-by-otu` / `--unifrac-by-taxonomy` | Input files for UniFrac beta diversity |
+| `--strain-overview-table` | Strain-level overview table |
+| `--unaligned-sequences-dump-file` | Write the reads behind each OTU from an archive OTU table as FASTA |
+| `--exclude-off-target-hits` | Drop hits outside each package's target domain |
+
+```bash
+# Cluster OTUs from several samples at ~species level, and make a wide-format table
+singlem summarise --input-otu-tables s1.otu_table.csv s2.otu_table.csv \
+  --cluster --output-otu-table clustered.otu_table.csv
+
+singlem summarise --input-otu-tables s1.otu_table.csv s2.otu_table.csv \
+  --wide-format-otu-table otus_by_sample.csv
+```
+
 ### Estimate fraction of reads that are bacterial/archaeal (prokaryotic) rather than eukaryotic/phage/etc
 ```bash
 singlem pipe \
@@ -312,12 +413,20 @@ singlem prokaryotic_fraction \
   -p sample.profile.tsv \
   > sample.prokaryotic_fraction.tsv
 ```
+The reads must be the same ones used to make the profile. Instead of the reads, `--input-metagenome-sizes` takes a TSV of `sample` and `num_bases` (total bases, forward + reverse). Output columns include `bacterial_archaeal_bases`, `metagenome_size`, `read_fraction` (%, capped at 100), `average_bacterial_archaeal_genome_size`, a `warning` column (set when unresolved lineages make the estimate uncertain), and the relative abundance assigned at each rank. `--output-per-taxon-read-fractions` writes per-taxon read fractions. Multi-copy plasmids are not accounted for, so the fraction may be slightly underestimated.
 
 ### Re-profile with updated reference database (no re-running pipe)
-Requires that the original run saved an `--archive-otu-table`.
+Requires that the original run saved an `--archive-otu-table`. For a joint SingleM + weebill profile, also save the weebill read sketch with `pipe --output-weebill-sketch`, and pass that directory to `renew --input-weebill-sketch`. Without a sketch, `renew` produces a marker-only profile.
 ```bash
+singlem pipe \
+  --forward sample_R1.fq.gz --reverse sample_R2.fq.gz \
+  --archive-otu-table sample.archive.otu_table.json.gz \
+  --output-weebill-sketch sample_weebill_sketch \
+  -p sample.profile.tsv --threads 8
+
 singlem renew \
   --input-archive-otu-table sample.archive.otu_table.json.gz \
+  --input-weebill-sketch sample_weebill_sketch \
   --taxonomic-profile sample_updated.profile.tsv \
   --metapackage /path/to/new_metapackage
 ```
@@ -343,7 +452,9 @@ Useful extras:
 - `--assembly-otu-tables` — appraise an assembly alongside (or instead of) binned genomes.
 - `--imperfect` — match OTU sequences that are similar but not identical (e.g. to credit a genus-level representative); tune with `--sequence-identity`.
 - `--plot appraise.svg` — render the appraisal visually (one rectangle per OTU sequence, sized by abundance).
-- `--output-binned-otu-table` / `--output-unbinned-otu-table` / `--output-unaccounted-for-otu-table` — write OTU tables of the represented vs. missing populations.
+- `--output-binned-otu-table` / `--output-unbinned-otu-table` / `--output-assembled-otu-table` / `--output-unaccounted-for-otu-table` — write OTU tables of the represented vs. missing populations. `--output-found-in` adds the genome/assembly each was found in; `--output-style archive` writes archive OTU tables.
+- `--metagenome-archive-otu-tables` / `--genome-archive-otu-tables` / `--assembly-archive-otu-tables` — archive OTU tables can be used as input instead.
+- `--plot-marker` — choose which marker gene `--plot` shows.
 
 ---
 
@@ -364,6 +475,19 @@ singlem supplement \
 ```
 A dereplication mode is required: either `--dereplicate-with-galah` (run galah at species level) or `--no-dereplication` (inputs are already dereplicated). A quality-filtering choice is also required: pass CheckM2 results with `--checkm2-quality-file`, or skip with `--no-quality-filter` (and optionally `--no-taxon-genome-lengths` if no CheckM2 file is supplied).
 
+Other useful options:
+- Taxonomy: `--taxonomy-file` (GTDB-Tk style 2 column TSV), `--gtdbtk-output-directory` (reuse an existing GTDB-Tk run), or `--new-fully-defined-taxonomies` (`path<TAB>taxonomy`, to species level). `--output-taxonomies` records the taxonomy given to each new genome.
+- Quality: `--checkm2-min-completeness` [50] and `--checkm2-max-contamination` [10].
+- Genes: `--gene-definitions` provides pre-called genes (genome, transcript and protein FASTA per line) instead of running Prodigal.
+- `--new-genome-fasta-files-list` takes a file of genome paths.
+
+Then profile with the new metapackage:
+```bash
+singlem pipe -1 R1.fq.gz -2 R2.fq.gz -p profile.tsv --metapackage supplemented.smpkg --threads 8
+```
+
+If the input metapackage bundles a weebill database (as the default does), the new genomes are also added to it with `weebill db-add` (requires weebill >=0.4.0), so they are detected in joint profiles. `--no-weebill` instead drops the weebill database from the output metapackage, after which `pipe` with it needs `--no-weebill` too.
+
 ### Build and query a SingleM database (`singlem makedb` / `singlem query`)
 Useful for asking "is this OTU sequence (or anything similar) present in samples B, C, D?". `.sdb` is the conventional database extension.
 ```bash
@@ -378,10 +502,18 @@ singlem query \
   --query-otu-table A.otu_table.csv \
   --max-divergence 3
 ```
-`query` can also dump database contents filtered by sample (`--sample-names`), by taxonomy (`--taxonomy Archaea`), or in full (`--dump`).
+`makedb` also accepts archive OTU tables (`--archive-otu-tables`) and lists of tables. To search protein windows, build with `--sequence-database-types nucleotide protein` and query with `--sequence-type protein`.
+
+Useful `query` options: `--max-nearest-neighbours` [20], `--limit-per-sequence` (cap the samples reported for each matched sequence), `--preload-db` (faster for many queries, uses more RAM) and `--query-archive-otu-tables`.
+
+`query` can also dump database contents filtered by sample (`--sample-names`, `--sample-list`), by taxonomy (`--taxonomy Archaea`), or in full (`--dump`).
 
 ### Re-derive a profile from an OTU table (`singlem condense`)
 `condense` turns an archive OTU table into a taxonomic profile. It is normally invoked implicitly by `pipe`'s `-p` / `--taxonomic-profile`, but can be run standalone — e.g. to recompute a profile with a different `--min-taxon-coverage` without re-running `pipe`. See "Save an archive OTU table" under Output Options for an example.
+
+Options: `--min-taxon-coverage`, `--trim-percent` (percentage of markers trimmed when taking the trimmed mean of marker coverages [10]), `--taxonomic-profile-krona` and `--output-after-em-otu-table` (the OTU table after expectation maximisation has distributed ambiguous OTUs between taxa).
+
+Standalone `condense` uses markers alone unless you supply `--weebill-profile weebill.tsv`. Supply a GTDB-annotated profile with `True_cov` from `weebill -u` to reproduce the `pipe` defaults. Joint mode pins species to weebill coverage, caps novel coverage by domain and uses `--alpha 1`. An uncorrected `Eff_cov` profile requires `--allow-eff-cov`. Also use `--fit-alpha` or supply a calibrated `--alpha` to adjust the scale. Use `--no-joint-pin-weebill-species` to fit species coverages freely, `--no-joint-novel-budget` to remove the cap, or `--no-joint` for standard EM with weebill-only species injection. Requesting `--output-after-em-otu-table` selects EM by default. See `singlem condense --full-help` for tuning options.
 
 ### Create or inspect a metapackage (`singlem metapackage`)
 Assemble individual SingleM packages (`.spkg`) into a metapackage, or inspect an existing one with `--describe`.
@@ -395,6 +527,7 @@ singlem metapackage \
   --metapackage new.smpkg \
   --nucleotide-sdb markers.sdb
 ```
+Other inputs: `--taxon-genome-lengths` (needed by `prokaryotic_fraction`; or `--no-taxon-genome-lengths`), `--no-nucleotide-sdb`, `--prefilter-diamond-db` (otherwise built by dereplicating the packages' sequences at `--prefilter-clustering-threshold`), `--taxonomy-database-name`/`--taxonomy-database-version`, and `--weebill-db`/`--weebill-c` to bundle a weebill two-stage database (`.syl2db`) and the `-c` value it was built with, for joint profiling (metapackage format v7).
 
 ### Build SingleM packages from scratch (`singlem seqs` → `create` → `regenerate`)
 Building a marker package is a multi-step expert workflow:
@@ -416,6 +549,33 @@ singlem create \
 ```
 `--gene-description` is required — it is the free-form text shown by `singlem metapackage --describe`.
 
+```bash
+# 3. Later, rebuild a package with new on-target sequences and taxonomy
+singlem regenerate \
+  --input-singlem-package marker.spkg \
+  --output-singlem-package marker.v2.spkg \
+  --input-sequences new_on_target.faa \
+  --input-taxonomy new_on_target_taxonomy.tsv \
+  --candidate-decoy-sequences decoys.faa --candidate-decoy-taxonomy decoys_taxonomy.tsv
+```
+`regenerate` can also move the window (`--window-position`), and `--no-candidate-decoy-sequences` keeps only the decoys already in the package.
+
+### Other package utilities
+```bash
+# Path to the tree inside each package (TSV of marker and tree_file)
+singlem get_tree --singlem-packages marker.spkg
+
+# Remove tree information and trim unaligned sequences (smaller package)
+singlem chainsaw --input-singlem-package marker.spkg --output-singlem-package marker.chainsaw.spkg
+
+# Trim the width of the package HMMs, for speed
+singlem trim_package_hmms --input-singlem-package marker.spkg --output-singlem-package marker.trimmed.spkg
+
+# Padded prefilter FASTA, window in a consistent position with 30 residues either side
+singlem prefilter-pad --metapackage /path/to/metapackage --output-fasta padded_prefilter.faa --flank-length 30
+```
+`chainsaw` and `trim_package_hmms` take `--keep-tree` to keep the tree.
+
 ---
 
 ## Phage Profiling (Lyrebird)
@@ -433,11 +593,19 @@ lyrebird pipe \
 ```
 Lyrebird uses >500 phage marker genes and vConTACT3-based taxonomy (not GTDB).
 
+With read input and a Lyrebird metapackage bundling a weebill database (v0.4.0 onwards, the default), `lyrebird pipe` reports known phage at their weebill k-mer coverage, and profiles only the remaining marker coverage as novel phage (at genus level or above). Pass `--no-weebill` for a marker-only profile. `lyrebird pipe` has no `--output-weebill-sketch`. `--weebill-residual-ceiling` [2.0] controls how much excess coverage on a known phage's marker (e.g. a gene shared with an unknown phage) is tolerated before it counts as novel.
+
 Lyrebird also provides `condense` and `renew` for archive OTU tables, mirroring their SingleM counterparts but using a Lyrebird metapackage. Save an archive OTU table from `lyrebird pipe` with `--archive-otu-table` to use them:
 ```bash
 # Re-derive a phage profile from an archive OTU table
 lyrebird condense \
   --input-archive-otu-table sample.archive.otu_table.json.gz \
+  -p sample.phage_profile.tsv
+
+# Phage profile from a separate weebill -u run (True_cov required unless --allow-eff-cov is set)
+lyrebird condense \
+  --input-archive-otu-table sample.archive.otu_table.json.gz \
+  --weebill-profile weebill_profile.tsv --weebill-residual \
   -p sample.phage_profile.tsv
 
 # Re-assign phage taxonomy against an updated Lyrebird metapackage
