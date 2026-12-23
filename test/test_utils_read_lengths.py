@@ -25,6 +25,20 @@ class Tests(unittest.TestCase):
             self.assertEqual([4, 2], first_sequence_lengths(path, 5))
             self.assertEqual([4], first_sequence_lengths(path, 1))
 
+    def test_wrapped_fastq(self):
+        # Long reads wrapped over several lines, including a quality line
+        # starting with '@', which must not be taken as the next record
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, 'a.fq')
+            with open(path, 'w') as f:
+                for name in ['a', 'b', 'c']:
+                    f.write('@%s\n' % name)
+                    f.write('ACGTACGTAC\n' * 100)
+                    f.write('+\n')
+                    f.write('@IIIIIIIII\n' + 'IIIIIIIIII\n' * 99)
+            self.assertEqual([1000, 1000, 1000], first_sequence_lengths(path, 5))
+            self.assertEqual([1000, 1000], first_sequence_lengths(path, 2))
+
     def test_fifo_is_not_read(self):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, 'fifo')

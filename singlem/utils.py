@@ -296,32 +296,16 @@ def first_sequence_lengths(path, num_sequences=5):
             is_gzip = f.read(2) == b'\x1f\x8b'
         handle = gzip.open(path, 'rt') if is_gzip else open(path)
 
+    # Parse whole records, since FASTA and FASTQ sequences may both be wrapped
+    # over several lines. Imported here because sequence_classes imports this
+    # module.
+    from .sequence_classes import SeqReader
     lengths = []
     try:
-        first_line = handle.readline()
-        if first_line.startswith('@'):
-            # FASTQ, assumed unwrapped
-            while len(lengths) < num_sequences:
-                sequence = handle.readline()
-                if sequence == '':
-                    break
-                lengths.append(len(sequence.strip()))
-                handle.readline()
-                handle.readline()
-                if handle.readline() == '':
-                    break
-        elif first_line.startswith('>'):
-            current = 0
-            for line in handle:
-                if line.startswith('>'):
-                    lengths.append(current)
-                    if len(lengths) >= num_sequences:
-                        break
-                    current = 0
-                else:
-                    current += len(line.strip())
-            else:
-                lengths.append(current)
+        for (_, sequence, _) in SeqReader().readfq(handle):
+            lengths.append(len(sequence))
+            if len(lengths) >= num_sequences:
+                break
     finally:
         handle.close()
         if zstd_process is not None:
